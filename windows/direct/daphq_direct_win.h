@@ -74,6 +74,7 @@ void daphq_direct_stop_ble_discovery(void* handle);
 DaphqDirectHostInfo daphq_direct_start_host(
     void* handle,
     int prefer_5ghz,
+    int allow_24ghz_fallback,
     const char* stable_tag);
 
 DaphqDirectClientConn daphq_direct_connect_client(

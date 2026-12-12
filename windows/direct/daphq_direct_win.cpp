@@ -1466,7 +1466,10 @@ static std::string DeriveStableDirectPsk(const std::string& clean_tag) {
 }
 
 DaphqDirectHostInfo daphq_direct_start_host(
-    void* handle, int prefer_5ghz, const char* stable_tag) {
+    void* handle,
+    int prefer_5ghz,
+    int allow_24ghz_fallback,
+    const char* stable_tag) {
   DaphqDirectHostInfo info{};
   if (!handle) return info;
   ComMtaScope com;
@@ -1517,6 +1520,10 @@ DaphqDirectHostInfo daphq_direct_start_host(
       // never overwrite their SSID/Passphrase and never stop it on teardown!
       if (tethering.TetheringOperationalState() == TetheringOperationalState::On &&
           orig_ssid_str != ssid) {
+        if (prefer_5ghz && !allow_24ghz_fallback &&
+            orig_band == TetheringWiFiBand::TwoPointFourGigahertz) {
+          return info;
+        }
         const std::string existing_ssid = orig_ssid_str;
         const std::string existing_psk = winrt::to_string(orig_psk);
         if (!existing_ssid.empty() && existing_psk.size() >= 8) {
@@ -1542,6 +1549,8 @@ DaphqDirectHostInfo daphq_direct_start_host(
       if (prefer_5ghz && cfg.IsBandSupported(TetheringWiFiBand::FiveGigahertz)) {
         cfg.Band(TetheringWiFiBand::FiveGigahertz);
         using_5g = true;
+      } else if (prefer_5ghz && !allow_24ghz_fallback) {
+        return info;
       }
 
       const bool config_matches =
@@ -1613,6 +1622,11 @@ DaphqDirectHostInfo daphq_direct_start_host(
           }
         } catch (...) {}
 
+        if (prefer_5ghz && !allow_24ghz_fallback && !actual_5g) {
+          daphq_direct_stop_session(handle);
+          return info;
+        }
+
         info.success = 1;
         std::snprintf(info.ssid, sizeof(info.ssid), "%s", ssid.c_str());
         std::snprintf(info.psk, sizeof(info.psk), "%s", psk.c_str());
@@ -1651,6 +1665,9 @@ DaphqDirectHostInfo daphq_direct_start_host(
   }
 
   // 2. Fallback strategy: Wi-Fi Direct AdvertisementPublisher LegacySettings
+  if (prefer_5ghz && !allow_24ghz_fallback) {
+    return info;
+  }
   try {
     WiFiDirectAdvertisementPublisher publisher;
     publisher.Advertisement().IsAutonomousGroupOwnerEnabled(true);

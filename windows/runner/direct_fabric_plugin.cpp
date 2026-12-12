@@ -818,11 +818,16 @@ DirectFabricPlugin::DirectFabricPlugin(
 
         if (method == "startDirectHost") {
           bool prefer_5g = true;
+          bool allow_24g = true;
           std::string stable_tag;
           if (const auto* args = std::get_if<EncodableMap>(call.arguments())) {
             auto it = args->find(EncodableValue("prefer5Ghz"));
             if (it != args->end()) {
               if (const auto* b = std::get_if<bool>(&it->second)) prefer_5g = *b;
+            }
+            auto fb_it = args->find(EncodableValue("allow24GhzFallback"));
+            if (fb_it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&fb_it->second)) allow_24g = *b;
             }
             auto tag_it = args->find(EncodableValue("stableTag"));
             if (tag_it != args->end()) {
@@ -833,11 +838,12 @@ DirectFabricPlugin::DirectFabricPlugin(
           }
           auto reply = s->TrackReply(std::move(result));
           if (!reply) return;
-          s->SpawnWorker([s, holder, reply, prefer_5g, stable_tag]() {
+          s->SpawnWorker([s, holder, reply, prefer_5g, allow_24g, stable_tag]() {
             if (s->destroyed.load()) return;
             const DaphqDirectHostInfo info = daphq_direct_start_host(
                 holder->handle,
                 prefer_5g ? 1 : 0,
+                allow_24g ? 1 : 0,
                 stable_tag.empty() ? nullptr : stable_tag.c_str());
             if (!info.success) {
               s->CompleteReplySuccess(reply, EncodableValue());
