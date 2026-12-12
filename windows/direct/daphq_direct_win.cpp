@@ -701,6 +701,9 @@ struct DirectContext {
   std::atomic<uint64_t> ble_generation{0};
   std::atomic<uint64_t> session_generation{0};
 
+  // Serializes host start and session teardown so overlapping worker threads
+  // cannot interleave SoftAP teardown with a newly started session.
+  std::mutex session_op_mu;
   std::mutex handle_mu;
   BluetoothLEAdvertisementPublisher ble_publisher{nullptr};
   BluetoothLEAdvertisementWatcher ble_watcher{nullptr};
@@ -995,6 +998,8 @@ void NotifyRadioStateChange(const std::shared_ptr<SharedCallbackState>& cb_state
     }
   }).detach();
 }
+
+void StopDirectSessionLocked(DirectContext* ctx, uint64_t stop_gen);
 
 }  // namespace
 
@@ -1476,7 +1481,10 @@ DaphqDirectHostInfo daphq_direct_start_host(
   auto* ctx = static_cast<DirectContext*>(handle);
   if (ctx->aborted.load()) return info;
 
-  daphq_direct_stop_session(handle);
+  std::lock_guard<std::mutex> session_lock(ctx->session_op_mu);
+  if (ctx->aborted.load()) return info;
+  const uint64_t stop_gen = ++ctx->session_generation;
+  StopDirectSessionLocked(ctx, stop_gen);
   const uint64_t my_gen = ++ctx->session_generation;
 
   const std::string clean_tag = SanitizeStableDirectTag(stable_tag);
@@ -1575,32 +1583,38 @@ DaphqDirectHostInfo daphq_direct_start_host(
         }
       }
       if (start_res.Status() == TetheringOperationStatus::Success) {
+        bool aborted_or_stale = false;
         {
           std::lock_guard<std::mutex> lock(ctx->handle_mu);
           if (ctx->aborted.load() || ctx->session_generation.load() != my_gen) {
-            try {
-              tethering.StopTetheringAsync().get();
-              NetworkOperatorTetheringAccessPointConfiguration restore;
-              restore.Ssid(orig_ssid);
-              restore.Passphrase(orig_psk);
-              restore.Band(orig_band);
-              tethering.ConfigureAccessPointAsync(restore).get();
-              ap_modified = false;
-            } catch (...) {}
-            return info;
+            aborted_or_stale = true;
+          } else {
+            ctx->tethering_mgr = tethering;
+            ctx->restore_tethering_config = true;
+            ctx->orig_ap_ssid = orig_ssid;
+            ctx->orig_ap_psk = orig_psk;
+            ctx->orig_ap_band = orig_band;
+            ap_modified = false;
           }
-          ctx->tethering_mgr = tethering;
-          ctx->restore_tethering_config = true;
-          ctx->orig_ap_ssid = orig_ssid;
-          ctx->orig_ap_psk = orig_psk;
-          ctx->orig_ap_band = orig_band;
-          ap_modified = false;
+        }
+        if (aborted_or_stale) {
+          // Run blocking WinRT teardown outside handle_mu to prevent shutdown stalls.
+          try {
+            tethering.StopTetheringAsync().get();
+            NetworkOperatorTetheringAccessPointConfiguration restore;
+            restore.Ssid(orig_ssid);
+            restore.Passphrase(orig_psk);
+            restore.Band(orig_band);
+            tethering.ConfigureAccessPointAsync(restore).get();
+            ap_modified = false;
+          } catch (...) {}
+          return info;
         }
 
         std::string host_ip;
         for (int i = 0; i < 12; ++i) {
           if (ctx->aborted.load()) {
-            daphq_direct_stop_session(handle);
+            StopDirectSessionLocked(ctx, ++ctx->session_generation);
             return info;
           }
           if (ctx->session_generation.load() != my_gen) {
@@ -1623,7 +1637,7 @@ DaphqDirectHostInfo daphq_direct_start_host(
         } catch (...) {}
 
         if (prefer_5ghz && !allow_24ghz_fallback && !actual_5g) {
-          daphq_direct_stop_session(handle);
+          StopDirectSessionLocked(ctx, ++ctx->session_generation);
           return info;
         }
 
@@ -1732,7 +1746,7 @@ DaphqDirectHostInfo daphq_direct_start_host(
     std::string host_ip;
     for (int i = 0; i < 6; ++i) {
       if (ctx->aborted.load()) {
-        daphq_direct_stop_session(handle);
+        StopDirectSessionLocked(ctx, ++ctx->session_generation);
         return info;
       }
       if (ctx->session_generation.load() != my_gen) {
@@ -1799,8 +1813,6 @@ DaphqDirectClientConn daphq_direct_connect_client(
 
   const std::wstring wprofile_xml = BuildWpa2ProfileXml(ssid, psk);
   const std::wstring wprofile_name = Utf8ToWide(ssid);
-  const bool is_persistent_dq =
-      (ssid.rfind("DIRECT-DQ-", 0) == 0 && ssid.size() >= 15);
   std::wstring saved_profile;
   bool wrote_saved_temp_name = false;
 
@@ -1810,10 +1822,16 @@ DaphqDirectClientConn daphq_direct_connect_client(
   params.dot11BssType = dot11_BSS_type_infrastructure;
   params.dwFlags = 0;
 
-  DWORD conn_res = ERROR_INVALID_PARAMETER;
-  if (is_persistent_dq) {
+  // Always prefer an ephemeral temporary WLAN profile first; if the adapter
+  // requires a named user profile, track it in saved_temp_profile_name so
+  // StopDirectSessionLocked unconditionally deletes it on teardown (never
+  // persisting Direct/Evil-Twin credentials in Windows WLAN profiles).
+  params.wlanConnectionMode = wlan_connection_mode_temporary_profile;
+  params.strProfile = wprofile_xml.c_str();
+  DWORD conn_res = ::WlanConnect(wlan, &iface_guid, &params, nullptr);
+  if (conn_res != ERROR_SUCCESS) {
     DWORD reason_code = 0;
-    const DWORD save_res = ::WlanSetProfile(
+    DWORD save_res = ::WlanSetProfile(
         wlan,
         &iface_guid,
         WLAN_PROFILE_USER,
@@ -1822,50 +1840,27 @@ DaphqDirectClientConn daphq_direct_connect_client(
         TRUE,
         nullptr,
         &reason_code);
-    if (save_res == ERROR_SUCCESS) {
-      params.wlanConnectionMode = wlan_connection_mode_profile;
-      params.strProfile = wprofile_name.c_str();
-      conn_res = ::WlanConnect(wlan, &iface_guid, &params, nullptr);
-    }
-  }
-
-  if (conn_res != ERROR_SUCCESS) {
-    params.wlanConnectionMode = wlan_connection_mode_temporary_profile;
-    params.strProfile = wprofile_xml.c_str();
-    conn_res = ::WlanConnect(wlan, &iface_guid, &params, nullptr);
-    if (conn_res != ERROR_SUCCESS) {
-      DWORD reason_code = 0;
-      DWORD save_res = ::WlanSetProfile(
-          wlan,
-          &iface_guid,
-          WLAN_PROFILE_USER,
-          wprofile_xml.c_str(),
-          nullptr,
-          TRUE,
-          nullptr,
-          &reason_code);
-      if (save_res != ERROR_SUCCESS) {
-        if (!prev_profile.empty()) {
-          std::lock_guard<std::mutex> lock(ctx->handle_mu);
-          if (ctx->session_generation.load() == my_gen) {
-            ctx->prev_wifi_profile.clear();
-          }
-        }
-        ::WlanCloseHandle(wlan, nullptr);
-        return conn;
-      }
-      if (!is_persistent_dq) {
-        saved_profile = wprofile_name;
+    if (save_res != ERROR_SUCCESS) {
+      if (!prev_profile.empty()) {
         std::lock_guard<std::mutex> lock(ctx->handle_mu);
         if (ctx->session_generation.load() == my_gen) {
-          ctx->saved_temp_profile_name = wprofile_name;
-          wrote_saved_temp_name = true;
+          ctx->prev_wifi_profile.clear();
         }
       }
-      params.wlanConnectionMode = wlan_connection_mode_profile;
-      params.strProfile = wprofile_name.c_str();
-      conn_res = ::WlanConnect(wlan, &iface_guid, &params, nullptr);
+      ::WlanCloseHandle(wlan, nullptr);
+      return conn;
     }
+    saved_profile = wprofile_name;
+    {
+      std::lock_guard<std::mutex> lock(ctx->handle_mu);
+      if (ctx->session_generation.load() == my_gen) {
+        ctx->saved_temp_profile_name = wprofile_name;
+        wrote_saved_temp_name = true;
+      }
+    }
+    params.wlanConnectionMode = wlan_connection_mode_profile;
+    params.strProfile = wprofile_name.c_str();
+    conn_res = ::WlanConnect(wlan, &iface_guid, &params, nullptr);
   }
 
   if (conn_res != ERROR_SUCCESS) {
@@ -2176,7 +2171,19 @@ void daphq_direct_stop_session(void* handle) {
   if (!handle) return;
   ComMtaScope com;
   auto* ctx = static_cast<DirectContext*>(handle);
+  // Increment session_generation BEFORE acquiring session_op_mu so any
+  // in-flight polling loop in start_host / connect_client exits promptly.
   const uint64_t stop_gen = ++ctx->session_generation;
+  std::lock_guard<std::mutex> session_lock(ctx->session_op_mu);
+  StopDirectSessionLocked(ctx, stop_gen);
+}
+
+}  // extern "C"
+
+namespace {
+
+void StopDirectSessionLocked(DirectContext* ctx, uint64_t stop_gen) {
+  if (!ctx) return;
 
   std::wstring temp_profile;
   std::wstring reconnect_profile;
@@ -2294,6 +2301,10 @@ void daphq_direct_stop_session(void* handle) {
     }
   }
 }
+
+}  // namespace
+
+extern "C" {
 
 int daphq_direct_get_host_client_ips(
     void* handle,

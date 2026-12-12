@@ -11,7 +11,8 @@ class DesktopWindowHelper {
   DesktopWindowHelper._();
 
   static Window? _cachedWindow;
-  static bool _startupConfigured = false;
+  static bool _geometryConfigured = false;
+  static bool _windowShown = false;
 
   static bool get _isDesktop =>
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;
@@ -39,8 +40,9 @@ class DesktopWindowHelper {
     return _cachedWindow;
   }
 
-  /// Applies startup window geometry, hidden title bar, minimum size, and focus.
-  /// Returns `true` once the native window has been configured.
+  /// Applies startup window geometry, hidden title bar, and minimum size.
+  /// Set [showImmediately] to `false` when calling before `runApp()` so the
+  /// native HWND stays hidden until Flutter paints its first frame.
   static bool configureStartupWindow({
     required Size size,
     required Size minimumSize,
@@ -48,33 +50,39 @@ class DesktopWindowHelper {
     required Color backgroundColor,
     bool center = true,
     bool skipTaskbar = false,
+    bool showImmediately = false,
   }) {
     if (!_isDesktop) return true;
-    if (_startupConfigured) return true;
     final window = resolveWindow();
     if (window == null) return false;
 
     try {
-      window.titleBarStyle = TitleBarStyle.hidden;
-      window.title = title;
-      window.backgroundColor = backgroundColor.toNative();
-      window.isVisibleInTaskbar = !skipTaskbar;
-      window.setSize(size.toNative(), false);
-      window.minimumSize = minimumSize.toNative();
-      if (center) {
-        window.center();
+      if (!_geometryConfigured) {
+        window.titleBarStyle = TitleBarStyle.hidden;
+        window.title = title;
+        window.backgroundColor = backgroundColor.toNative();
+        window.isVisibleInTaskbar = !skipTaskbar;
+        window.setSize(size.toNative(), false);
+        window.minimumSize = minimumSize.toNative();
+        if (center) {
+          window.center();
+        }
+        _geometryConfigured = true;
       }
-      window.show();
-      window.focus();
-      _startupConfigured = true;
-      return true;
+      if (showImmediately && !_windowShown) {
+        window.show();
+        window.focus();
+        _windowShown = true;
+      }
+      return showImmediately ? _windowShown : _geometryConfigured;
     } catch (_) {
       return false;
     }
   }
 
-  /// Ensures startup configuration runs even on runners (like Win32) whose
-  /// native HWND becomes active only after the first Flutter frame.
+  /// Shows and focuses the native desktop window after the first Flutter frame
+  /// has painted, also applying startup geometry if the HWND wasn't ready
+  /// before `runApp()`.
   static void scheduleStartupConfiguration({
     required Size size,
     required Size minimumSize,
@@ -84,22 +92,21 @@ class DesktopWindowHelper {
     bool skipTaskbar = false,
   }) {
     if (!_isDesktop) return;
-    bool tryApply() => configureStartupWindow(
+    bool tryShow() => configureStartupWindow(
       size: size,
       minimumSize: minimumSize,
       title: title,
       backgroundColor: backgroundColor,
       center: center,
       skipTaskbar: skipTaskbar,
+      showImmediately: true,
     );
 
-    if (tryApply()) return;
-
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (tryApply()) return;
+      if (tryShow()) return;
       unawaited(
         Future<void>.delayed(const Duration(milliseconds: 50), () {
-          tryApply();
+          tryShow();
         }),
       );
     });

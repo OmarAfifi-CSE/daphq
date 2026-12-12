@@ -660,6 +660,8 @@ class DirectFabricHandler(
                     "reverseConnect" to json.optBoolean("reverseConnect", false),
                     "frequencyMhz" to freq,
                     "reverseToken" to optNullableString("reverseToken"),
+                    "error" to optNullableString("error"),
+                    "targetRequestId" to optNullableString("targetRequestId"),
                     "sourceBleAddress" to sourceBleAddress,
                 ),
             )

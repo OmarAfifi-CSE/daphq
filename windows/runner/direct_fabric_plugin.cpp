@@ -645,6 +645,14 @@ struct DirectFabricPlugin::Impl : public std::enable_shared_from_this<Impl> {
     if (!rev_token.empty()) {
       map[EncodableValue("reverseToken")] = EncodableValue(rev_token);
     }
+    const std::string err = GetJsonString(obj, "error");
+    if (!err.empty()) {
+      map[EncodableValue("error")] = EncodableValue(err);
+    }
+    const std::string target_req_id = GetJsonString(obj, "targetRequestId");
+    if (!target_req_id.empty()) {
+      map[EncodableValue("targetRequestId")] = EncodableValue(target_req_id);
+    }
     s->EmitEvent(map);
   }
 };

@@ -16,6 +16,7 @@ import java.io.IOException
 import java.security.MessageDigest
 
 private const val TAG = "NativeShareHandler"
+private const val EXTRA_SHARE_CONSUMED = "com.omarafifi.daphq.SHARE_CONSUMED"
 
 class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
     private val appContext: Context = context.applicationContext
@@ -37,6 +38,13 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
                 "cancelShare" -> {
                     val prev = shareJob
                     prev?.cancel()
+                    synchronized(pendingPaths) {
+                        pendingPaths.clear()
+                    }
+                    val cancelledEvent = JSONObject().apply {
+                        put("status", "cancelled")
+                    }.toString()
+                    eventSink?.success(cancelledEvent)
                     shareJob = shareScope.launch {
                         try {
                             prev?.join()
@@ -74,9 +82,11 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
 
     fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_SHARE_CONSUMED, false)) return
         val action = intent.action
 
         if (Intent.ACTION_SEND == action || Intent.ACTION_SEND_MULTIPLE == action) {
+            intent.putExtra(EXTRA_SHARE_CONSUMED, true)
             wasLaunchedFromShare = true
             val uris = mutableListOf<Uri>()
 
@@ -141,6 +151,20 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
             if (!shareCacheDir.exists()) shareCacheDir.mkdirs()
             val canonicalCachePrefix = shareCacheDir.canonicalPath + File.separator
 
+            val startEvent = JSONObject().apply {
+                put("status", "start")
+                put("count", uris.size)
+            }.toString()
+            withContext(Dispatchers.Main) {
+                if (eventSink != null) {
+                    eventSink?.success(startEvent)
+                } else {
+                    synchronized(pendingPaths) {
+                        pendingPaths.add(startEvent)
+                    }
+                }
+            }
+
             uris.forEach { uri ->
                 if (!isActive) return@launch // Stop processing if job was cancelled
 
@@ -177,7 +201,13 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
                         ?: throw IOException("Unable to open input stream for shared URI")
                     input.use { stream ->
                         FileOutputStream(candidate).use { output ->
-                            stream.copyTo(output, bufferSize = 64 * 1024)
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                ensureActive()
+                                val bytesRead = stream.read(buffer)
+                                if (bytesRead == -1) break
+                                output.write(buffer, 0, bytesRead)
+                            }
                         }
                     }
 

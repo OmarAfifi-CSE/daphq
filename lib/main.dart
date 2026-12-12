@@ -116,6 +116,7 @@ void main(List<String> args) async {
       backgroundColor: Colors.transparent,
       skipTaskbar: false,
       title: 'Daphq',
+      showImmediately: false,
     );
   }
 

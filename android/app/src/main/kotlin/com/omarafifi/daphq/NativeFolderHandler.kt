@@ -2,7 +2,7 @@ package com.omarafifi.daphq
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
@@ -46,8 +46,11 @@ class NativeFolderHandler(context: Context, messenger: BinaryMessenger) {
 
             if (targetPath.startsWith("/storage/emulated/0")) {
                 val rel = targetPath.removePrefix("/storage/emulated/0").trim('/')
-                val docId = if (rel.isEmpty()) "primary:" else "primary:${Uri.encode(rel)}"
-                val safUri = Uri.parse("content://com.android.externalstorage.documents/document/$docId")
+                val docId = if (rel.isEmpty()) "primary:" else "primary:$rel"
+                val safUri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    docId,
+                )
                 intent.setDataAndType(safUri, "vnd.android.document/directory")
                 try {
                     appContext.startActivity(intent)
