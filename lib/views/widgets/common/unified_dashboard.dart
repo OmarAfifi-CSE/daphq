@@ -351,13 +351,32 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
                       ),
                       SizedBox(width: 8.rw(isDesktop, desktopScale: scale)),
                       Expanded(
-                        child: Text(
-                          "${state.selectedPaths.length} ${state.selectedPaths.length == 1 ? 'item' : 'items'} selected",
-                          style: TextStyle(
-                            color: AppColors.textPrimary,
-                            fontSize: 12.rx(isDesktop, desktopScale: scale),
-                            fontWeight: FontWeight.w600,
-                          ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              "${state.selectedPaths.length} ${state.selectedPaths.length == 1 ? 'item' : 'items'} selected",
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: AppColors.textPrimary,
+                                fontSize: 12.rx(isDesktop, desktopScale: scale),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              "Tap a device on the radar to send",
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: AppColors.textSecondary,
+                                fontSize:
+                                    10.5.rx(isDesktop, desktopScale: scale),
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       TextButton(

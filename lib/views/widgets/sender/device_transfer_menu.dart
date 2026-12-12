@@ -5,7 +5,9 @@ import '../../../cubits/transfer_state.dart';
 import '../../../core/app_colors.dart';
 import '../../../core/responsive_utils.dart';
 import '../../../core/file_utils.dart';
+import '../../../fabric/direct_native_bridge.dart';
 import '../../../fabric/peer_models.dart';
+import '../../../fabric/smart_link_evaluator.dart';
 import '../common/animated_press_button.dart';
 import '../common/unified_add_button.dart';
 
@@ -85,6 +87,110 @@ class DeviceTransferMenu extends StatelessWidget {
     }
   }
 
+  static ({String label, IconData icon, Color color}) _resolveRouteBadge(
+    UnifiedPeer targetPeer,
+    TransferState state,
+  ) {
+    final localCaps =
+        state.localRadioCapabilities ??
+        LocalRadioCapabilities.fallbackForPlatform(
+          DirectNativeBridge.currentPlatform(),
+        );
+    final plan = const SmartLinkEvaluator().planTransfer(
+      peer: targetPeer,
+      localCaps: localCaps,
+      localPeerId: state.localPeerId ?? '',
+    );
+
+    if (plan.reason == 'Direct Hotspot') {
+      return (
+        label: 'Direct Hotspot • Full Speed',
+        icon: Icons.bolt_rounded,
+        color: AppColors.success,
+      );
+    }
+
+    switch (plan.strategy) {
+      case LinkExecutionStrategy.lanTriggeredDirectP2p:
+        return (
+          label: 'Direct 5GHz Wi-Fi • Auto',
+          icon: Icons.bolt_rounded,
+          color: AppColors.success,
+        );
+      case LinkExecutionStrategy.bleTriggeredDirectP2p:
+        return (
+          label: 'Offline Direct Wi-Fi',
+          icon: Icons.bolt_rounded,
+          color: AppColors.success,
+        );
+      case LinkExecutionStrategy.lanTlsDirect:
+        return (
+          label: 'Wi-Fi Network • Encrypted',
+          icon: Icons.wifi_rounded,
+          color: AppColors.primaryLight,
+        );
+      case LinkExecutionStrategy.legacyPlainLan:
+        return (
+          label: 'Wi-Fi Network',
+          icon: Icons.wifi_rounded,
+          color: AppColors.textSecondary,
+        );
+      case LinkExecutionStrategy.unreachable:
+        return (
+          label: plan.reason,
+          icon: Icons.warning_amber_rounded,
+          color: AppColors.discoveryFailed,
+        );
+    }
+  }
+
+  Widget _buildHeaderTitle(
+    ({String label, IconData icon, Color color})? routeBadge,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          "Send to $name",
+          style: TextStyle(
+            color: AppColors.textPrimary,
+            fontSize: 17.rx(isDesktop),
+            fontWeight: FontWeight.w700,
+          ),
+          maxLines: routeBadge != null ? 1 : 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        if (routeBadge != null) ...[
+          SizedBox(height: 2.rh(isDesktop)),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                routeBadge.icon,
+                color: routeBadge.color,
+                size: 12.rx(isDesktop),
+              ),
+              SizedBox(width: 4.rw(isDesktop)),
+              Flexible(
+                child: Text(
+                  routeBadge.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: routeBadge.color,
+                    fontSize: 11.rx(isDesktop),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cubit = context.read<TransferCubit>();
@@ -94,8 +200,24 @@ class DeviceTransferMenu extends StatelessWidget {
           previous.selectedPaths != current.selectedPaths ||
           previous.selectedPathsIsDir != current.selectedPathsIsDir ||
           previous.isTransferring != current.isTransferring ||
-          previous.isAddingFiles != current.isAddingFiles,
+          previous.isAddingFiles != current.isAddingFiles ||
+          previous.localRadioCapabilities != current.localRadioCapabilities ||
+          previous.localPeerId != current.localPeerId ||
+          (peer != null && previous.unifiedPeers != current.unifiedPeers),
       builder: (context, state) {
+        UnifiedPeer? activePeer = peer;
+        if (peer != null) {
+          for (final candidate in state.unifiedPeers) {
+            if (candidate.peerId == peer!.peerId) {
+              activePeer = candidate;
+              break;
+            }
+          }
+        }
+        final routeBadge = activePeer == null
+            ? null
+            : _resolveRouteBadge(activePeer, state);
+
         return Container(
           padding: EdgeInsets.all(20.rr(isDesktop)),
           child: Column(
@@ -118,18 +240,7 @@ class DeviceTransferMenu extends StatelessWidget {
                       ),
                     ),
                     SizedBox(width: 10.rw(isDesktop)),
-                    Expanded(
-                      child: Text(
-                        "Send to $name",
-                        style: TextStyle(
-                          color: AppColors.textPrimary,
-                          fontSize: 17.rx(isDesktop),
-                          fontWeight: FontWeight.w700,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
+                    Expanded(child: _buildHeaderTitle(routeBadge)),
                   ],
                 ),
                 if (state.selectedPaths.isNotEmpty) ...[
@@ -181,18 +292,7 @@ class DeviceTransferMenu extends StatelessWidget {
                             ),
                           ),
                           SizedBox(width: 10.rw(isDesktop)),
-                          Expanded(
-                            child: Text(
-                              "Send to $name",
-                              style: TextStyle(
-                                color: AppColors.textPrimary,
-                                fontSize: 17.rx(isDesktop),
-                                fontWeight: FontWeight.w700,
-                              ),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
+                          Expanded(child: _buildHeaderTitle(routeBadge)),
                         ],
                       ),
                     ),
@@ -368,8 +468,8 @@ class DeviceTransferMenu extends StatelessWidget {
                 onPressed: state.selectedPaths.isEmpty || state.isTransferring
                     ? null
                     : () {
-                        if (peer != null) {
-                          cubit.sendToPeer(peer!);
+                        if (activePeer != null) {
+                          cubit.sendToPeer(activePeer);
                         } else {
                           cubit.setTargetIp(ip);
                           cubit.sendData();

@@ -1042,6 +1042,155 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'UnifiedDashboard selection banner guides user to tap a device on radar without overflow',
+      (tester) async {
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            isReceiving: true,
+            receiveFolder: '/storage/emulated/0/Download',
+            selectedPaths: const ['/storage/emulated/0/DCIM/photo.jpg'],
+          ),
+        );
+        addTearDown(cubit.close);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        for (final entry in const [
+          (size: Size(360, 690), isDesktop: false),
+          (size: Size(1280, 800), isDesktop: true),
+        ]) {
+          await tester.binding.setSurfaceSize(entry.size);
+          await tester.pumpWidget(
+            _wrapWithApp(
+              cubit: cubit,
+              child: UnifiedDashboard(isDesktop: entry.isDesktop),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+
+          expect(find.text('1 item selected'), findsOneWidget);
+          expect(
+            find.text('Tap a device on the radar to send'),
+            findsOneWidget,
+          );
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets(
+      'DeviceTransferMenu displays Direct 5GHz and LAN route readiness badges cleanly without overflow',
+      (tester) async {
+        final directPeer = UnifiedPeer(
+          peerId: 'direct-peer-ui-1',
+          name: 'Omar-Workstation-Ultra',
+          platform: PeerPlatform.windows,
+          lanIp: '192.168.1.40',
+          port: 62004,
+          caps: const PeerCapabilities(
+            tlsSupported: true,
+            direct5gHostCapable: true,
+            directClientCapable: true,
+            multiStreamSupported: true,
+            platform: PeerPlatform.windows,
+          ),
+          lastSeenLan: DateTime.now(),
+        );
+        final lanOnlyPeer = UnifiedPeer(
+          peerId: 'lan-only-peer-ui-2',
+          name: 'Ethernet-Desktop',
+          platform: PeerPlatform.windows,
+          lanIp: '192.168.1.41',
+          port: 62004,
+          caps: const PeerCapabilities(
+            tlsSupported: true,
+            direct5gHostCapable: false,
+            directClientCapable: false,
+            multiStreamSupported: true,
+            platform: PeerPlatform.windows,
+          ),
+          lastSeenLan: DateTime.now(),
+        );
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            localPeerId: 'local-peer-ui',
+            localRadioCapabilities: const LocalRadioCapabilities(
+              hasWifi: true,
+              hasBle: true,
+              canHostDirect5g: true,
+              localPlatform: PeerPlatform.android,
+            ),
+            selectedPaths: const [r'C:\Users\Omar\Desktop\video.mp4'],
+            unifiedPeers: [directPeer, lanOnlyPeer],
+          ),
+        );
+        addTearDown(cubit.close);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        for (final entry in const [
+          (size: Size(1100, 700), isDesktop: true),
+          (size: Size(720, 420), isDesktop: true),
+          (size: Size(360, 690), isDesktop: false),
+        ]) {
+          await tester.binding.setSurfaceSize(entry.size);
+          await tester.pumpWidget(
+            _wrapWithApp(
+              cubit: cubit,
+              child: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () => DeviceTransferMenu.show(
+                    context,
+                    directPeer.lanIp!,
+                    directPeer.name,
+                    entry.isDesktop,
+                    peer: directPeer,
+                  ),
+                  child: const Text('Open Direct Menu'),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('Open Direct Menu'));
+          await tester.pump(const Duration(milliseconds: 300));
+
+          expect(find.text('Direct 5GHz Wi-Fi • Auto'), findsOneWidget);
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'Direct badge overflowed at ${entry.size}',
+          );
+        }
+
+        // LAN-only peer shows encrypted Wi-Fi Network badge cleanly.
+        await tester.binding.setSurfaceSize(const Size(360, 690));
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () => DeviceTransferMenu.show(
+                  context,
+                  lanOnlyPeer.lanIp!,
+                  lanOnlyPeer.name,
+                  false,
+                  peer: lanOnlyPeer,
+                ),
+                child: const Text('Open LAN Menu'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open LAN Menu'));
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(find.text('Wi-Fi Network • Encrypted'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('resolvePickedDirectoryPath & DesktopWindowHelper', () {
