@@ -1,8 +1,62 @@
 # Changelog
 
-Complete version history of **Daphq**, covering every release from **v1.0.0** through **v3.0.0**, verified directly against the codebase changes in each release.
+Complete version history of **Daphq**, covering every release from **v1.0.0** through **v3.1.0**, verified directly against the codebase changes in each release.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
+
+---
+
+## [3.1.0] (`3.1.0+11`)
+
+Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **162 passing tests**.
+
+### Added
+
+* **Full Folder & 0-Byte Fidelity (`SenderController`, `ReceiverController`):**
+  * Preserves nested empty subfolders (`emptyDirs`) alongside regular files, supports standalone empty folders and 0-byte files end-to-end, and prevents file-vs-empty-folder naming collisions during batch staging.
+* **1-Tap Transfer Retry & Live Route Awareness (`TransferCubit`, `TransferProgressView`, `DeviceTransferMenu`):**
+  * Added a 1-tap **Retry** action directly on failed outgoing transfer cards while retaining the target peer and file batch safely even after staging is cleared.
+  * Added live route badges (`Direct 5GHz Wi-Fi`, `Direct Hotspot`, `Wi-Fi Network • Encrypted`, `Device offline`) and selection guidance directly inside `DeviceTransferMenu` and `OrbitalRadar`, plus empty-radar onboarding guidance.
+* **Fast Direct Fallback Signaling (`v2_protocol_framing.dart`, `DirectNativeBridge`, `DirectFabricHandler.kt`, `direct_fabric_plugin.cpp`):**
+  * Added correlated `joinFailed` and `hostFailed` signaling with `requestId`/`targetRequestId` so pre-bytes Direct setup failures switch to the alternate host or Router LAN immediately instead of waiting for connection timeouts.
+* **Android Share Processing Indicator (`NativeShareHandler.kt`, `NativeShareService`):**
+  * Emits cooperative `start`/`done`/`cancelled` share stream events with live `"Processing files..."` feedback while staging large shared items from the Android Share sheet.
+
+### Security
+
+* **Strict Shared-LAN TLS 1.3 Enforcement & Direct `dataToken` Authentication (`ReceiverController`, `SenderController`, `TransferCubit`):**
+  * Never downgrades shared Router LAN TLS 1.3 transfers to an unencrypted `dataPort` — all Router LAN multi-stream workers stay strictly on pinned TLS 1.3, and link-type authorization (`isPrivateDirectLinkProvider`) is decoupled completely from remote `freqMhz` metadata so spoofed or stale frequencies can never downgrade encryption.
+  * On private WPA2-PSK Direct P2P / Hotspot links, ephemeral fast data workers now enforce **both** peer IP pinning and a per-session `dataToken` exchanged inside the TLS control handshake, with automatic fallback to the TLS primary port if blocked.
+* **Hardened Direct Control & Windows Ephemeral WLAN Profiles (`TransferCubit`, `daphq_direct_win.cpp`):**
+  * Enforced session-owner authorization on Direct `teardown` (`unauthorizedTeardown`), atomic lock claims on LAN/BLE `startHostAndWait`/`joinHost`, and strict beacon-prefix + reverse-connect + `reverseToken` validation for untrusted BLE `joinHost` requests on Windows (preventing Evil-Twin hijacks while supporting Android 16 `AndroidShare_XXXX` 5GHz LOHS).
+  * Switched Windows Direct client Wi-Fi connections to ephemeral temporary profiles with unconditional teardown deletion (`WlanDeleteProfile`), leaving zero persisted Direct Wi-Fi profiles on Windows.
+
+### Changed & Improved
+
+* **Original Shared Filenames Preserved Verbatim (`NativeShareHandler.kt`):**
+  * Isolated shared URIs into deterministic hash subdirectories (`daphq_shared/<hash>/<originalName>`) instead of prepending hash prefixes to filenames, keeping received filenames clean and identical to the source.
+* **120 FPS UI & Responsive Layout Polish (`lib/views/`):**
+  * Cached radar sweep painters and isolated dashboard rebuilds, suppressed redundant `PeerRegistry` stream emissions on BLE RSSI-only heartbeats, moved radar pulse control into `BlocListener`, and replaced nested `AnimatedContainer` churn inside `AnimatedBuilder`.
+  * Refactored `DeviceTransferMenu` onto a single persistent `CustomScrollView` (fixing mid-drag `DraggableScrollableSheet` interruptions), pinned `InfoDialog` actions, added full dark-theme `MarkdownStyleSheet` styling and active **Cancel** support to `UpdateDialog`, and verified overflow-free layouts down to `320×540` and `720×420` at `1.5×` text scaling.
+* **Zero-Flash Windows Startup (`DesktopWindowHelper`, `main.dart`):**
+  * Deferred `window.show()` and focus until after the first painted frame on Windows, eliminating the unpainted startup window flash.
+* **Website & Toolchain Upgrades:**
+  * Updated official website links across the app, documentation, and metadata to **`https://daphq.omar-afifi.com/`**.
+  * Upgraded dependencies and platform tooling to **Flutter 3.50 / Dart `^3.14.0`**, **Gradle 9.5.0 / AGP 9.3.1 / Kotlin 2.4.20**, `material_ui ^1.13.0`, `window_manager ^0.7.2`, `file_picker ^13.6.1`, `permission_handler ^13.1.1`, `flutter_foreground_task ^11.0.3`, `package_info_plus ^10.2.2`, `device_info_plus ^13.3.0`, and `flutter_markdown_plus ^1.1.0`.
+
+### Fixed
+
+* **Transfer State & Concurrency Races (`SenderController`, `ReceiverController`, `TransferCubit`):**
+  * Eliminated pre-send and post-completion error flashes, isolated rapid Cancel + Retry sessions in `SenderController` so unwinding sessions never tear down or hang subsequent transfers, rejected incoming transfers with `BUSY` while sending (`isBusyProvider`), and preserved cancelled-receive history entries when `cancelReceiving()` clears active state synchronously.
+  * Unified `SmartLinkEvaluator.resolveUseReverseConnect` across initial planning and bidirectional same-OS host fallbacks (`Android ↔ Android`, `Windows ↔ Windows`), and stopped `_waitForHostedClientIp` from selecting unrelated pre-existing hotspot clients before the real peer joins.
+* **Windows & Android Native Stability (`daphq_direct_win.cpp`, `NativeShareHandler.kt`, `NativeFolderHandler.kt`, `picked_directory_resolver.dart`):**
+  * Serialized Windows `start_host` / `stop_session` operations (`session_op_mu`) without blocking WinRT teardown inside `handle_mu`, and honored `allow24GhzFallback` on Windows Direct hosting.
+  * Fixed Android Activity leaks, moved share cache cleanup off the UI thread, prevented share-intent re-processing (`EXTRA_SHARE_CONSUMED`), replaced manual SAF URI concatenation with `DocumentsContract.buildDocumentUri`, and fixed `resolvePickedDirectoryPath` double-decoding (`%` / `%20`), NTFS/ext4/F2FS volume UUIDs, and `raw:` path traversal checks.
+* **Updater & Menu Edge Cases (`UpdateDialog`, `DeviceTransferMenu`, `CustomSnackBar`, `TrustedDevicesDialog`):**
+  * Guarded `UpdateDialog` downloads with a monotonic sequence token (`_downloadSeq`) and per-attempt `.partial.$seq` files so cancelling during SHA-256 verification or rapid Cancel → Retry never installs a cancelled package or deletes an active retry.
+  * Fixed 1-peer offline detection (`[peer] -> []`) and auto-dismiss on incoming receive in `DeviceTransferMenu`, stabilized `CustomSnackBar` timer refresh, and moved `TrustedDevicesDialog` `SafeArea` inside the sheet background.
+* **Automated Regression Coverage (`test/` — 162 passing tests):**
+  * Expanded the suite from **118 to 162 automated tests** covering TLS pinning, Direct `dataToken` rejection, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
 
 ---
 

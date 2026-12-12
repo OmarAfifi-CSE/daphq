@@ -18,7 +18,7 @@
     <img alt="Windows 10/11 + Android" src="https://img.shields.io/badge/Platforms-Windows_10%2F11_%2B_Android-448AFF?style=flat-square">
     <img alt="Offline Transfers" src="https://img.shields.io/badge/100%25_Local-No_Internet_Needed-64B5F6?style=flat-square">
     <img alt="Zero Telemetry" src="https://img.shields.io/badge/Telemetry-Zero-0A0A1A?style=flat-square">
-    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-118_Passing-2EA043?style=flat-square">
+    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-162_Passing-2EA043?style=flat-square">
   </p>
 
   <br>
@@ -35,11 +35,11 @@ Moving big videos or whole photo albums between your phone and PC shouldn't requ
 
 | Story | The Experience | What Daphq Does |
 | :--- | :--- | :--- |
-| **📦 Move the Big Stuff** | Less *"still uploading..."* More *"already there."* Send 4K videos or entire folder trees without cloud limits or file compression. | Sends full folders intact at **80–90+ MB/s** on 5GHz Wi-Fi |
-| **⚡ Zero-Touch 5GHz Link** | No typing IP addresses or fighting network settings. Open Daphq, pick a device, and transfer directly. | Automatic Bluetooth &amp; Wi-Fi pairing with bidirectional 5GHz host selection |
-| **📡 Safe With Manual Hotspots** | Already running Windows Mobile Hotspot for other devices? Daphq never resets your password or shuts your hotspot down. | Detects &amp; reuses your active Windows Mobile Hotspot cleanly |
-| **🖱️ Share From Anywhere** | Send straight from where your files already live instead of digging through pickers twice. | Right-click **Send via Daphq** in Windows Explorer or use Android's **Share** menu |
-| **🔒 Nothing Leaves the Room** | Family photos and personal work never touch the internet, never burn mobile data, and never transfer without permission. | Local device-to-device transfers with explicit receiver approval |
+| **📦 Move the Big Stuff** | Less *"still uploading..."* More *"already there."* Send 4K videos or entire folder trees without cloud limits or file compression. | Sends full folders (including empty subfolders &amp; exact filenames) at **80–90+ MB/s** on 5GHz Wi-Fi |
+| **⚡ Zero-Touch 5GHz Link** | No typing IP addresses or fighting network settings. Open Daphq, pick a device, and transfer directly. | Automatic Wi-Fi &amp; Bluetooth pairing with live route badge and bidirectional 5GHz host flip |
+| **📡 Safe With Manual Hotspots** | Already running Windows Mobile Hotspot for other devices? Daphq never resets your password or shuts your hotspot down. | Detects &amp; reuses your active Windows Mobile Hotspot cleanly without leaving stray profiles |
+| **🖱️ Share From Anywhere** | Send straight from where your files already live instead of digging through pickers twice. | Right-click **Send via Daphq** in Windows Explorer or use Android's **Share** menu with original filenames preserved |
+| **🔒 Nothing Leaves the Room** | Family photos and personal work never touch the internet, never burn mobile data, and never transfer without permission. | Pinned **TLS 1.3** encryption on shared Wi-Fi, explicit receiver approval, and Trusted Devices |
 
 ---
 
@@ -89,10 +89,10 @@ device getting the files.            on your Orbital Radar.              device�
 ## ✨ Designed for Everyday Reliability
 
 * **Real 5GHz Speed, Zero Bloat:** Streams directly over your local Wi-Fi hardware to saturate 802.11ac / Wi-Fi 6 speeds instead of throttling through slow web wrappers.
-* **Bidirectional Smart Fallback:** If one device's Wi-Fi chip can't host a 5GHz direct group, Daphq flips hosting to the capable device automatically—keeping speeds high.
-* **Whole Folder Reconstruction:** Drops nested folders onto your receiving device with the exact directory layout preserved. Duplicate filenames are renamed safely (`photo (1).jpg`) instead of overwriting existing files.
-* **Transfer History & Quick Access:** Review completed transfers anytime and jump straight to received files with **Show in Folder**.
-* **Clear Status, Not Cryptic Errors:** Friendly, human-readable status prompts and synced sender/receiver progress bars (`MB/s` and live ETA).
+* **Bidirectional Smart Fallback:** If one device's Wi-Fi chip can't host a 5GHz direct group (including Android ↔ Android and Windows ↔ Windows), Daphq flips hosting automatically or falls back seamlessly to encrypted Wi-Fi LAN.
+* **Whole Folder &amp; Exact Filename Fidelity:** Preserves nested directory trees (including empty subfolders and 0-byte files) and original shared filenames verbatim—safely renaming duplicates (`photo (1).jpg`) instead of overwriting.
+* **1-Tap Retry, Transfer History &amp; Quick Access:** Retry interrupted sends with a single tap, review completed transfers anytime, and jump straight to received files with **Show in Folder**.
+* **Clear Status, Not Cryptic Errors:** Live route badges (`Direct 5GHz Wi-Fi`, `Direct Hotspot`, `Wi-Fi Network • Encrypted`), friendly status prompts, and synced sender/receiver progress bars (`MB/s` and live ETA).
 
 ---
 
@@ -116,9 +116,9 @@ Get the latest ready-to-run builds for **Windows 10/11** and **Android** from th
 
 ### Split-Plane Architecture
 
-* **Discovery & Trust Plane:** UDP broadcasts + BLE GATT beacons feed `PeerRegistry`. Device pairing and control actions (`startHostAndWait`, `joinHost`, transfer approval) run over **EC P-256 TLS** with SHA-256 certificate pinning (`lib/security/device_identity_service.dart`, `lib/security/trusted_devices_service.dart`).
-* **Bulk Data Plane:** Multi-stream raw TCP workers (`lib/controllers/sender_controller.dart`, `lib/controllers/receiver_controller.dart`, `lib/controllers/v2_protocol_framing.dart`) using `tcpNoDelay`, zero-copy `Uint8List.sublistView` slicing, an `8 MB` socket flush threshold, and strict `safeRelativePath` traversal sanitization.
-* **Native Radio Fabric:** Windows WinRT SoftAP & Wi-Fi Direct (`windows/direct/daphq_direct_win.cpp`) with deterministic PSK derivation (`DeriveStableDirectPsk`) and manual hotspot preservation; Android Kotlin BLE/P2P controller (`android/app/src/main/kotlin/com/omarafifi/daphq/DirectFabricHandler.kt`).
+* **Discovery & Trust Plane:** UDP broadcasts + BLE GATT beacons feed `PeerRegistry`. Device pairing and control actions (`startHostAndWait`, `joinHost`, `joinFailed`, `hostFailed`, `teardown`, transfer approval) run over **EC P-256 TLS 1.3** with SHA-256 certificate pinning (`lib/security/device_identity_service.dart`, `lib/security/trusted_devices_service.dart`).
+* **Bulk Data Plane:** Multi-stream v2 workers (`lib/controllers/sender_controller.dart`, `lib/controllers/receiver_controller.dart`, `lib/controllers/v2_protocol_framing.dart`) keep all shared Router LAN workers strictly on pinned **TLS 1.3**, while private WPA2-PSK Direct P2P / Hotspot links accelerate over peer-IP and TLS-exchanged `dataToken`-authenticated fast TCP workers with `tcpNoDelay`, zero-copy `Uint8List.sublistView` slicing, an `8 MB` flush threshold, and strict `safeRelativePath` traversal sanitization.
+* **Native Radio Fabric:** Serialized Windows WinRT SoftAP & Wi-Fi Direct (`windows/direct/daphq_direct_win.cpp`) with ephemeral WLAN client profiles and manual hotspot preservation; Android Kotlin BLE/P2P/LOHS controller (`android/app/src/main/kotlin/com/omarafifi/daphq/DirectFabricHandler.kt`) supporting Android 16 5GHz Local-Only Hotspot.
 
 ### Build & Quality Gates
 
@@ -127,7 +127,7 @@ git clone https://github.com/omarafifi-cse/daphq.git
 cd daphq
 flutter pub get
 
-# Static analysis & automated test suite (118 passing tests)
+# Static analysis & automated test suite (162 passing tests)
 flutter analyze
 flutter test
 ```
