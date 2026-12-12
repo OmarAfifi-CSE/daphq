@@ -701,6 +701,7 @@ void main() {
           onListening: (boundPort) {
             if (!listening.isCompleted) listening.complete(boundPort);
           },
+          isPrivateDirectLinkProvider: () => true,
           onPeerReportedFrequency: reportedFreqs.add,
           freeBytesProvider: () async => 1024 * 1024 * 1024,
           onUpdate: (m) {
@@ -832,6 +833,7 @@ void main() {
         useTls: true,
         expectedSenderFingerprint: txIdentity.certFingerprint,
         localIdentity: rxIdentity,
+        isPrivateDirectLink: true,
         onPeerReportedFrequency: reportedFreqs.add,
         freeBytesProvider: () async => 1024 * 1024 * 1024,
         onUpdate: (m) {
@@ -2414,6 +2416,402 @@ void main() {
       expect(bound.plain, isNotNull);
       addTearDown(() => bound.plain!.close());
       expect(bound.plain!.port, fallbackPort);
+    });
+  });
+
+  group('Refutation Gate Protocol Security & Integrity Regressions', () {
+    late Directory tempRoot;
+    late Directory sendDir;
+    late Directory recvDir;
+
+    setUp(() async {
+      tempRoot = await Directory.systemTemp.createTemp('daphq_refute_proto_');
+      sendDir = await Directory('${tempRoot.path}/send').create();
+      recvDir = await Directory('${tempRoot.path}/recv').create();
+    });
+
+    tearDown(() async {
+      try {
+        await tempRoot.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    test('Router LAN TLS 4-stream transfer never advertises plaintext dataPort and completes over pinned TLS', () async {
+      final rxIdentity = await DeviceIdentityService(
+        directoryProvider: () async => Directory('${tempRoot.path}/rx_id')..createSync(),
+      ).loadOrCreate();
+      final txIdentity = await DeviceIdentityService(
+        directoryProvider: () async => Directory('${tempRoot.path}/tx_id')..createSync(),
+      ).loadOrCreate();
+
+      int? trackedDirectFreq;
+      final receiver = ReceiverController();
+      final listening = Completer<int>();
+      final stopped = Completer<void>();
+
+      unawaited(
+        receiver.startReceiver(
+          saveDirectory: recvDir.path,
+          deviceName: 'LanRx',
+          port: 0,
+          tlsContext: rxIdentity.createServerContext(),
+          localIdentity: rxIdentity,
+          directFrequencyProvider: () => trackedDirectFreq,
+          isPrivateDirectLinkProvider: () => false,
+          onPeerReportedFrequency: (f) => trackedDirectFreq = f,
+          onListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: (_) {},
+          onRequestAuth: (_, _, _, _) async => true,
+          onRequestAuthV2: (_) async => true,
+          onDone: () {
+            if (!stopped.isCompleted) stopped.complete();
+          },
+        ),
+      );
+
+      final port = await listening.future.timeout(const Duration(seconds: 5));
+      try {
+        // Connect as a raw TLS control client that ALSO attempts to poison
+        // directFrequencyProvider by spoofing `"freqMhz": 5180` on Router LAN.
+        final ctrl = await connectTransferSocket(
+          host: '127.0.0.1',
+          port: port,
+          useTls: true,
+          timeout: const Duration(seconds: 5),
+          expectedPeerFingerprint: rxIdentity.certFingerprint,
+        );
+        final ctrlReader = BufferedSocketReader(ctrl);
+        addTearDown(() async {
+          await ctrlReader.cancel();
+          ctrl.destroy();
+        });
+
+        final sessionId = generateTransferSessionId();
+        final proofMsg = DeviceIdentityService.buildAuthProofMessage(
+          sessionId: sessionId,
+          senderPeerId: txIdentity.peerId,
+          senderFingerprint: txIdentity.certFingerprint,
+          serverFingerprint: rxIdentity.certFingerprint,
+        );
+        ctrl.write(
+          '${jsonEncode({
+            'v': 2,
+            'sessionId': sessionId,
+            'streams': 4,
+            'dataAuth': true,
+            'freqMhz': 5180,
+            'senderPeerId': txIdentity.peerId,
+            'senderFp': txIdentity.certFingerprint,
+            'senderCertPem': txIdentity.certificatePem,
+            'senderProof': DeviceIdentityService.signAuthProof(
+              privateKeyPem: txIdentity.privateKeyPem,
+              message: proofMsg,
+            ),
+            'fileName': 'secret.bin',
+            'fileSize': 16,
+            'senderDeviceName': 'LanTx',
+            'isFolder': false,
+            'files': [
+              {'path': 'secret.bin', 'size': 16},
+            ],
+          })}\n',
+        );
+        await ctrl.flush();
+
+        final readyRes = await ctrlReader.readJsonHeader(
+          maxHeaderBytes: 64 * 1024,
+          timeout: const Duration(seconds: 5),
+        );
+        expect(readyRes, isNotNull);
+        expect(readyRes!.header['s'], 'r');
+        // BLOCKER regression check: shared Router LAN TLS must NEVER advertise
+        // an unencrypted plaintext dataPort, even when a peer spoofs freqMhz!
+        expect(readyRes.header.containsKey('dataPort'), isFalse);
+        expect(readyRes.header['dataToken'], isA<String>());
+        expect(trackedDirectFreq, isNull);
+      } finally {
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+      }
+    });
+
+    test('Direct P2P fast data port requires TLS-exchanged dataToken and rejects rogue workers', () async {
+      final rxIdentity = await DeviceIdentityService(
+        directoryProvider: () async => Directory('${tempRoot.path}/rx_direct')..createSync(),
+      ).loadOrCreate();
+
+      final receiver = ReceiverController();
+      final listening = Completer<int>();
+      final stopped = Completer<void>();
+
+      unawaited(
+        receiver.startReceiver(
+          saveDirectory: recvDir.path,
+          deviceName: 'DirectRx',
+          port: 0,
+          tlsContext: rxIdentity.createServerContext(),
+          localIdentity: rxIdentity,
+          directFrequencyProvider: () => 5200,
+          isPrivateDirectLinkProvider: () => true,
+          onListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: (_) {},
+          onRequestAuth: (_, _, _, _) async => true,
+          onRequestAuthV2: (_) async => true,
+          onDone: () {
+            if (!stopped.isCompleted) stopped.complete();
+          },
+        ),
+      );
+
+      final port = await listening.future.timeout(const Duration(seconds: 5));
+      try {
+        final ctrl = await connectTransferSocket(
+          host: '127.0.0.1',
+          port: port,
+          useTls: true,
+          timeout: const Duration(seconds: 5),
+          expectedPeerFingerprint: rxIdentity.certFingerprint,
+        );
+        final ctrlReader = BufferedSocketReader(ctrl);
+        addTearDown(() async {
+          await ctrlReader.cancel();
+          ctrl.destroy();
+        });
+
+        final sessionId = generateTransferSessionId();
+        ctrl.write(
+          '${jsonEncode({
+            'v': 2,
+            'sessionId': sessionId,
+            'streams': 2,
+            'dataAuth': true,
+            'fileName': 'fast.bin',
+            'fileSize': 8,
+            'senderDeviceName': 'DirectTx',
+            'isFolder': false,
+            'files': [
+              {'path': 'fast.bin', 'size': 8},
+            ],
+          })}\n',
+        );
+        await ctrl.flush();
+
+        final readyRes = await ctrlReader.readJsonHeader(
+          maxHeaderBytes: 64 * 1024,
+          timeout: const Duration(seconds: 5),
+        );
+        expect(readyRes, isNotNull);
+        final dataPort = readyRes!.header['dataPort'] as int?;
+        final dataToken = readyRes.header['dataToken'] as String?;
+        expect(dataPort, isNotNull);
+        expect(dataPort!, greaterThan(0));
+        expect(dataToken, isNotNull);
+        expect(dataToken!, isNotEmpty);
+
+        // Rogue worker connecting with matching sessionId but WRONG dataToken
+        // must be rejected with INVALID_SESSION.
+        final rogue = await Socket.connect('127.0.0.1', dataPort);
+        final rogueReader = BufferedSocketReader(rogue);
+        addTearDown(() async {
+          await rogueReader.cancel();
+          rogue.destroy();
+        });
+        rogue.write(
+          '${jsonEncode({
+            'v': 2,
+            'role': 'data',
+            'sessionId': sessionId,
+            'workerIndex': 0,
+            'dataToken': 'wrong-token',
+          })}\n',
+        );
+        await rogue.flush();
+        final rogueReply = await rogueReader.readJsonHeader(
+          maxHeaderBytes: 4096,
+          timeout: const Duration(seconds: 3),
+        );
+        expect(rogueReply?.header['status'], 'REJECTED');
+        expect(rogueReply?.header['reason'], 'INVALID_SESSION');
+      } finally {
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+      }
+    });
+
+    test('isBusyProvider rejects incoming transfers with BUSY cleanly', () async {
+      final receiver = ReceiverController();
+      final listening = Completer<int>();
+      final stopped = Completer<void>();
+
+      unawaited(
+        receiver.startReceiver(
+          saveDirectory: recvDir.path,
+          deviceName: 'BusyRx',
+          port: 0,
+          isBusyProvider: () => true,
+          onListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: (_) {},
+          onRequestAuth: (_, _, _, _) async => true,
+          onDone: () {
+            if (!stopped.isCompleted) stopped.complete();
+          },
+        ),
+      );
+
+      final port = await listening.future.timeout(const Duration(seconds: 5));
+      try {
+        final f = File('${sendDir.path}/busy_test.txt')..writeAsStringSync('hi');
+        final sender = SenderController();
+        Object? sendErr;
+        try {
+          await sender.sendData(
+            paths: [f.path],
+            targetIp: '127.0.0.1',
+            targetDeviceName: 'BusyRx',
+            senderDeviceName: 'Tx',
+            port: port,
+            onUpdate: (_) {},
+          );
+        } catch (e) {
+          sendErr = e;
+        }
+        expect(sendErr.toString(), contains('busy with another transfer'));
+      } finally {
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+      }
+    });
+
+    test('mixed file and same-named empty folder plus trailing-dot/control-char filenames transfer without collision or crash', () async {
+      final notesFile = File('${sendDir.path}/notes')..writeAsStringSync('file-body');
+      final otherParent = await Directory('${sendDir.path}/other').create();
+      final emptyNotesDir = await Directory('${otherParent.path}/notes').create();
+
+      final receiver = ReceiverController();
+      final listening = Completer<int>();
+      final stopped = Completer<void>();
+      final done = Completer<void>();
+
+      unawaited(
+        receiver.startReceiver(
+          saveDirectory: recvDir.path,
+          deviceName: 'MixedRx',
+          port: 0,
+          onListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: (m) {
+            if (m.phase == TransferPhase.done && !done.isCompleted) {
+              done.complete();
+            }
+          },
+          onRequestAuth: (_, _, _, _) async => true,
+          onDone: () {
+            if (!stopped.isCompleted) stopped.complete();
+          },
+        ),
+      );
+
+      final port = await listening.future.timeout(const Duration(seconds: 5));
+      try {
+        final sender = SenderController();
+        await sender.sendData(
+          paths: [notesFile.path, emptyNotesDir.path],
+          targetIp: '127.0.0.1',
+          targetDeviceName: 'MixedRx',
+          senderDeviceName: 'Tx',
+          port: port,
+          onUpdate: (_) {},
+        );
+        await done.future.timeout(const Duration(seconds: 5));
+
+        expect(File('${recvDir.path}/notes').existsSync(), isTrue);
+        expect(File('${recvDir.path}/notes').readAsStringSync(), 'file-body');
+        expect(Directory('${recvDir.path}/notes (1)').existsSync(), isTrue);
+      } finally {
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+      }
+
+      // Verify Windows-unsafe trailing dots/spaces and ASCII control chars sanitize cleanly.
+      expect(ReceiverController.safeRelativePath('Report.'), 'Report');
+      expect(ReceiverController.safeRelativePath('CON '), 'file_CON');
+      expect(ReceiverController.safeRelativePath('hello\tworld.txt'), 'hello_world.txt');
+    });
+
+    test('rapid cancel and immediate retry on SenderController does not tear down Transfer #2', () async {
+      final f1 = File('${sendDir.path}/first.bin')..writeAsBytesSync(List<int>.filled(4096, 1));
+      final f2 = File('${sendDir.path}/second.bin')..writeAsBytesSync(List<int>.filled(4096, 2));
+
+      final receiver = ReceiverController();
+      final listening = Completer<int>();
+      final stopped = Completer<void>();
+      final authGate1 = Completer<bool>();
+      var authCalls = 0;
+
+      unawaited(
+        receiver.startReceiver(
+          saveDirectory: recvDir.path,
+          deviceName: 'RetryRx',
+          port: 0,
+          onListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: (_) {},
+          onRequestAuth: (_, _, _, _) {
+            authCalls++;
+            if (authCalls == 1) return authGate1.future;
+            return Future<bool>.value(true);
+          },
+          onDone: () {
+            if (!stopped.isCompleted) stopped.complete();
+          },
+        ),
+      );
+
+      final port = await listening.future.timeout(const Duration(seconds: 5));
+      try {
+        final sender = SenderController();
+        final send1 = sender
+            .sendData(
+              paths: [f1.path],
+              targetIp: '127.0.0.1',
+              targetDeviceName: 'RetryRx',
+              senderDeviceName: 'Tx',
+              port: port,
+              onUpdate: (_) {},
+            )
+            .catchError((_) {});
+
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        sender.cancel();
+        if (!authGate1.isCompleted) authGate1.complete(false);
+
+        // Start Transfer #2 immediately while Transfer #1's async teardown is still settling.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await sender.sendData(
+          paths: [f2.path],
+          targetIp: '127.0.0.1',
+          targetDeviceName: 'RetryRx',
+          senderDeviceName: 'Tx',
+          port: port,
+          onUpdate: (_) {},
+        );
+        await send1;
+
+        final saved = File('${recvDir.path}/second.bin');
+        expect(saved.existsSync(), isTrue);
+        expect(saved.lengthSync(), 4096);
+      } finally {
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+      }
     });
   });
 }

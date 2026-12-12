@@ -35,7 +35,7 @@ class DirectGattLinkRequestEvent extends DirectFabricEvent {
   final String peerId;
   final String peerName;
   final String? peerFingerprint;
-  final String action; // 'startDirectHost' | 'connectClient' | 'reverseReady' | 'teardown'
+  final String action; // 'startHostAndWait' | 'hostReady' | 'hostFailed' | 'joinHost' | 'joinFailed' | 'teardown'
   final String? ssid;
   final String? psk;
   final String? hostIp;
@@ -44,6 +44,8 @@ class DirectGattLinkRequestEvent extends DirectFabricEvent {
   final int? frequencyMhz;
   final String? sourceBleAddress;
   final String? reverseToken;
+  final String? error;
+  final String? targetRequestId;
 
   const DirectGattLinkRequestEvent({
     required this.requestId,
@@ -59,6 +61,8 @@ class DirectGattLinkRequestEvent extends DirectFabricEvent {
     this.frequencyMhz,
     this.sourceBleAddress,
     this.reverseToken,
+    this.error,
+    this.targetRequestId,
   });
 }
 
@@ -238,6 +242,8 @@ class DirectNativeBridge {
           frequencyMhz: (map['frequencyMhz'] as num?)?.toInt(),
           sourceBleAddress: map['sourceBleAddress'] as String?,
           reverseToken: map['reverseToken'] as String?,
+          error: map['error'] as String?,
+          targetRequestId: map['targetRequestId'] as String?,
         );
 
       case 'p2pState':

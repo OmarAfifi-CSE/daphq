@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
 import '../core/app_constants.dart';
+import '../fabric/smart_link_evaluator.dart';
 import '../models/transfer_model.dart';
 import '../security/device_identity_service.dart';
 import 'v2_protocol_framing.dart';
@@ -29,15 +30,17 @@ class TransferSendException implements Exception {
 /// (`1–4` parallel streams) + Reverse-Connect (for Windows Defender zero-prompt P2P).
 class SenderController {
   Socket? _activeSocket;
-  final Set<Socket> _activeWorkerSockets = <Socket>{};
+  Set<Socket> _activeWorkerSockets = <Socket>{};
   ServerSocket? _reversePlainServer;
   SecureServerSocket? _reverseSecureServer;
   ServerSocket? _reverseFastDataServer;
-  Completer<({Socket socket, BufferedSocketReader reader})?>?
+  Completer<({Socket socket, BufferedSocketReader reader, bool peerSupportsDataAuth})?>?
       _reverseControlCompleter;
-  final ListQueue<Completer<Socket>> _reverseDataWaiters =
+  Completer<Map<String, dynamic>>? _activeReadyCompleter;
+  Completer<void>? _activeDoneCompleter;
+  ListQueue<Completer<Socket>> _reverseDataWaiters =
       ListQueue<Completer<Socket>>();
-  final List<Socket> _reverseUnclaimedData = <Socket>[];
+  List<Socket> _reverseUnclaimedData = <Socket>[];
   bool _isCancelled = false;
   int _activeTransferSeq = 0;
   String? _cancelReason;
@@ -63,10 +66,32 @@ class SenderController {
     Duration reverseConnectTimeout = const Duration(seconds: 30),
     void Function(int boundPort)? onReverseListening,
     int? Function()? directFrequencyProvider,
+    bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
   }) async {
+    // Supersede any lingering prior transfer waiters so an immediately retried
+    // send wakes up an unwinding prior session cleanly without leaking timers.
     final int myTransferSeq = ++_activeTransferSeq;
+    if (_activeReadyCompleter != null && !_activeReadyCompleter!.isCompleted) {
+      _activeReadyCompleter!.completeError('Transfer Cancelled');
+    }
+    _activeReadyCompleter = null;
+    if (_activeDoneCompleter != null && !_activeDoneCompleter!.isCompleted) {
+      _activeDoneCompleter!.completeError('Transfer Cancelled');
+    }
+    _activeDoneCompleter = null;
+    if (_reverseControlCompleter != null &&
+        !_reverseControlCompleter!.isCompleted) {
+      _reverseControlCompleter!.completeError('Transfer Cancelled');
+    }
+    _reverseControlCompleter = null;
+    for (final waiter in _reverseDataWaiters.toList()) {
+      if (!waiter.isCompleted) {
+        waiter.completeError('Transfer Cancelled');
+      }
+    }
+    _reverseDataWaiters.clear();
     _isCancelled = false;
     _cancelReason = null;
     _wasRejectedByReceiver = false;
@@ -77,14 +102,32 @@ class SenderController {
     final List<BufferedSocketReader> auxiliaryReaders = <BufferedSocketReader>[];
     StreamSubscription<Socket>? reverseAcceptSub;
     StreamSubscription<Socket>? reverseFastAcceptSub;
+    ServerSocket? localReversePlainServer;
+    SecureServerSocket? localReverseSecureServer;
+    ServerSocket? localReverseFastDataServer;
+    final Set<Socket> localWorkerSockets = <Socket>{};
+    final ListQueue<Completer<Socket>> localReverseDataWaiters =
+        ListQueue<Completer<Socket>>();
+    final List<Socket> localReverseUnclaimedData = <Socket>[];
+    Completer<({Socket socket, BufferedSocketReader reader, bool peerSupportsDataAuth})?>?
+        localReverseControlCompleter;
+    Completer<Map<String, dynamic>>? localReadyCompleter;
+    Completer<void>? localDoneCompleter;
     final Stopwatch stopwatch = Stopwatch();
     int sentBytes = 0;
     double totalSizeBytes = 0;
     String? originalName;
     bool sentMetadataHeader = false;
+    bool isTransferAborted() =>
+        _isCancelled || myTransferSeq != _activeTransferSeq;
+    void emitUpdate(TransferModel model) {
+      if (myTransferSeq == _activeTransferSeq) {
+        onUpdate(model);
+      }
+    }
 
     try {
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: "Analyzing Files...",
           analyzeCount: 0,
@@ -108,7 +151,7 @@ class SenderController {
       }
 
       Future<void> flushBatch(List<File> batch, String fromPath) async {
-        if (_isCancelled) return;
+        if (isTransferAborted()) return;
         final results = await Future.wait(
           batch.map((f) async {
             try {
@@ -136,7 +179,7 @@ class SenderController {
       }
 
       for (final String path in paths) {
-        if (_isCancelled) break;
+        if (isTransferAborted()) break;
         if (await FileSystemEntity.isDirectory(path)) {
           final dir = Directory(path);
           final fromPath = dir.parent.path;
@@ -153,7 +196,7 @@ class SenderController {
               in dir
                   .list(recursive: true, followLinks: false)
                   .handleError((_) {})) {
-            if (_isCancelled) break;
+            if (isTransferAborted()) break;
             if (entity is Directory) {
               final relDir = p
                   .relative(entity.path, from: fromPath)
@@ -166,7 +209,7 @@ class SenderController {
               discoveredCount++;
 
               if (discoveredCount % 50 == 0) {
-                onUpdate(
+                emitUpdate(
                   TransferModel(
                     status: "Analyzing...",
                     analyzeCount: discoveredCount,
@@ -181,7 +224,7 @@ class SenderController {
               }
             }
           }
-          if (!_isCancelled) {
+          if (!isTransferAborted()) {
             await flushBatch(batch, fromPath);
           }
         } else {
@@ -193,7 +236,7 @@ class SenderController {
         }
       }
 
-      if (_isCancelled) throw "Transfer Cancelled";
+      if (isTransferAborted()) throw "Transfer Cancelled";
 
       deduplicateRelativePaths(fileList);
 
@@ -246,6 +289,7 @@ class SenderController {
         if (isV2Requested) "v": 2,
         if (isV2Requested) "sessionId": sessionId,
         if (isV2Requested) "streams": requestedStreams,
+        if (isV2Requested) "dataAuth": true,
         if (localIdentity != null) "senderPeerId": localIdentity.peerId,
         if (localIdentity != null) "senderFp": localIdentity.certFingerprint,
         "fileName": originalName,
@@ -267,7 +311,7 @@ class SenderController {
             "Please select a subfolder instead of the entire drive root.";
       }
 
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: listenForReverseReceiver
               ? "Waiting for direct reverse link..."
@@ -277,15 +321,19 @@ class SenderController {
         ),
       );
 
-      final Completer<({Socket socket, BufferedSocketReader reader})?>
+      final Completer<({Socket socket, BufferedSocketReader reader, bool peerSupportsDataAuth})?>
           reverseControlCompleter =
-          Completer<({Socket socket, BufferedSocketReader reader})?>();
+          Completer<({Socket socket, BufferedSocketReader reader, bool peerSupportsDataAuth})?>();
       reverseControlCompleter.future.catchError((_) => null);
+      localReverseControlCompleter = reverseControlCompleter;
       _reverseControlCompleter = reverseControlCompleter;
-      _reverseDataWaiters.clear();
-      _reverseUnclaimedData.clear();
+      _reverseDataWaiters = localReverseDataWaiters;
+      _reverseUnclaimedData = localReverseUnclaimedData;
+      _activeWorkerSockets = localWorkerSockets;
 
       String? observedPeerFp = initialExpectedFp;
+      String? expectedReversePeerIp;
+      String? reverseDataToken;
 
       if (listenForReverseReceiver) {
         final tlsContext = useTls ? localIdentity?.createServerContext() : null;
@@ -293,16 +341,22 @@ class SenderController {
           port: port,
           retryDelay: const Duration(milliseconds: 250),
           maxAttempts: 4,
-          isCancelled: () => _isCancelled,
+          isCancelled: isTransferAborted,
           onAttempt: (_, _) {},
           tlsContext: tlsContext,
         );
-        _reversePlainServer = bound.plain;
-        _reverseSecureServer = bound.secure;
+        localReversePlainServer = bound.plain;
+        localReverseSecureServer = bound.secure;
+        if (myTransferSeq == _activeTransferSeq) {
+          _reversePlainServer = localReversePlainServer;
+          _reverseSecureServer = localReverseSecureServer;
+        }
         final int boundPort =
-            _reverseSecureServer?.port ?? _reversePlainServer?.port ?? port;
+            localReverseSecureServer?.port ??
+            localReversePlainServer?.port ??
+            port;
         final Stream<Socket> acceptStream =
-            _reverseSecureServer ?? _reversePlainServer!;
+            localReverseSecureServer ?? localReversePlainServer!;
 
         reverseAcceptSub = acceptStream.listen(
           (incoming) {
@@ -311,12 +365,18 @@ class SenderController {
               incoming: incoming,
               expectedSessionId: sessionId,
               expectedReverseToken: reverseAuthToken,
-              onControlConnected: (sock, reader) {
+              expectedPeerIpProvider: () => expectedReversePeerIp,
+              expectedDataTokenProvider: () => reverseDataToken,
+              onControlConnected: (sock, reader, peerSupportsDataAuth) {
                 if (!reverseControlCompleter.isCompleted &&
-                    !_isCancelled &&
-                    myTransferSeq == _activeTransferSeq) {
+                    !isTransferAborted()) {
+                  expectedReversePeerIp = sock.remoteAddress.address;
                   reverseControlCompleter.complete(
-                    (socket: sock, reader: reader),
+                    (
+                      socket: sock,
+                      reader: reader,
+                      peerSupportsDataAuth: peerSupportsDataAuth,
+                    ),
                   );
                 } else {
                   unawaited(reader.cancel());
@@ -324,13 +384,17 @@ class SenderController {
                 }
               },
               onDataWorkerConnected: (workerIdx, sock, reader) {
-                if (_isCancelled || myTransferSeq != _activeTransferSeq) {
+                if (isTransferAborted()) {
                   unawaited(reader.cancel());
                   sock.destroy();
                   return;
                 }
                 auxiliaryReaders.add(reader);
-                _deliverReverseDataSocket(sock);
+                _deliverReverseDataSocket(
+                  sock,
+                  waiters: localReverseDataWaiters,
+                  unclaimed: localReverseUnclaimedData,
+                );
               },
             );
           },
@@ -347,18 +411,32 @@ class SenderController {
         }
         controlSocket = ctrl.socket;
         controlReader = ctrl.reader;
+        final String controlPeerIp = controlSocket.remoteAddress.address;
+        expectedReversePeerIp = controlPeerIp;
 
-        if (isV2Requested && parallelStreams > 1) {
+        final bool allowPlainReverseFastData =
+            !useTls ||
+            SmartLinkEvaluator.isPrivateDirectLinkIp(controlPeerIp) ||
+            (isPrivateDirectLinkProvider?.call() ?? false);
+        if (isV2Requested && parallelStreams > 1 && allowPlainReverseFastData) {
+          if (useTls && ctrl.peerSupportsDataAuth) {
+            reverseDataToken = generateTransferSessionId();
+            metadata["dataToken"] = reverseDataToken;
+          }
           try {
             final fastSrv = await ServerSocket.bind(
               InternetAddress.anyIPv4,
               0,
               shared: true,
             );
-            _reverseFastDataServer = fastSrv;
+            localReverseFastDataServer = fastSrv;
+            if (myTransferSeq == _activeTransferSeq) {
+              _reverseFastDataServer = fastSrv;
+            }
             reverseFastAcceptSub = fastSrv.listen(
               (Socket incoming) {
-                if (myTransferSeq != _activeTransferSeq || _isCancelled) {
+                if (isTransferAborted() ||
+                    incoming.remoteAddress.address != controlPeerIp) {
                   incoming.destroy();
                   return;
                 }
@@ -366,18 +444,24 @@ class SenderController {
                   incoming: incoming,
                   expectedSessionId: sessionId,
                   expectedReverseToken: reverseAuthToken,
-                  onControlConnected: (sock, rdr) {
+                  expectedPeerIpProvider: () => controlPeerIp,
+                  expectedDataTokenProvider: () => reverseDataToken,
+                  onControlConnected: (sock, rdr, _) {
                     unawaited(rdr.cancel());
                     sock.destroy();
                   },
                   onDataWorkerConnected: (workerIdx, sock, rdr) {
-                    if (myTransferSeq != _activeTransferSeq || _isCancelled) {
+                    if (isTransferAborted()) {
                       unawaited(rdr.cancel());
                       sock.destroy();
                       return;
                     }
                     auxiliaryReaders.add(rdr);
-                    _deliverReverseDataSocket(sock);
+                    _deliverReverseDataSocket(
+                      sock,
+                      waiters: localReverseDataWaiters,
+                      unclaimed: localReverseUnclaimedData,
+                    );
                   },
                 );
               },
@@ -398,7 +482,7 @@ class SenderController {
         StackTrace? lastConnectSt;
 
         for (int attempt = 1; attempt <= maxConnectAttempts; attempt++) {
-          if (_isCancelled) throw "Transfer Cancelled";
+          if (isTransferAborted()) throw "Transfer Cancelled";
           final Duration remaining = connectDeadline.difference(DateTime.now());
           if (remaining <= Duration.zero) break;
           final Duration attemptTimeout = isDirectLink
@@ -427,7 +511,7 @@ class SenderController {
           } on SocketException catch (e, st) {
             lastConnectError = e;
             lastConnectSt = st;
-            if (attempt >= maxConnectAttempts || _isCancelled) rethrow;
+            if (attempt >= maxConnectAttempts || isTransferAborted()) rethrow;
             await Future<void>.delayed(const Duration(milliseconds: 250));
           }
         }
@@ -441,8 +525,10 @@ class SenderController {
         controlReader = BufferedSocketReader(controlSocket);
       }
 
-      if (_isCancelled) throw "Transfer Cancelled";
-      _activeSocket = controlSocket;
+      if (isTransferAborted()) throw "Transfer Cancelled";
+      if (myTransferSeq == _activeTransferSeq) {
+        _activeSocket = controlSocket;
+      }
 
       if (useTls && !listenForReverseReceiver) {
         final peerCert = controlSocket is SecureSocket
@@ -498,6 +584,12 @@ class SenderController {
       final Completer<void> doneCompleter = Completer();
       readyCompleter.future.catchError((_) => <String, dynamic>{});
       doneCompleter.future.catchError((_) {});
+      localReadyCompleter = readyCompleter;
+      localDoneCompleter = doneCompleter;
+      if (myTransferSeq == _activeTransferSeq) {
+        _activeReadyCompleter = readyCompleter;
+        _activeDoneCompleter = doneCompleter;
+      }
 
       unawaited(
         controlReader.drainLines(
@@ -518,17 +610,24 @@ class SenderController {
                     : reason == "BUSY"
                     ? "$targetLabel is busy with another transfer."
                     : "Transfer rejected by $targetLabel.";
-                _isCancelled = true;
-                _wasRejectedByReceiver = true;
-                _cancelReason = errorMsg;
                 if (!readyCompleter.isCompleted) {
                   readyCompleter.completeError(errorMsg);
                 }
                 if (!doneCompleter.isCompleted) {
                   doneCompleter.completeError(errorMsg);
                 }
+                if (myTransferSeq != _activeTransferSeq) {
+                  try {
+                    controlSocket?.destroy();
+                  } catch (_) {}
+                  return;
+                }
+                _isCancelled = true;
+                _wasRejectedByReceiver = true;
+                _cancelReason = errorMsg;
                 _abortInflightTransport(
                   errorMsg,
+                  transferSeq: myTransferSeq,
                   controlSocket: controlSocket,
                 );
               } else if (response["s"] == "r") {
@@ -543,11 +642,13 @@ class SenderController {
             } catch (_) {}
           },
           onError: (_) => _handleControlChannelDisconnect(
+            transferSeq: myTransferSeq,
             readyCompleter: readyCompleter,
             doneCompleter: doneCompleter,
             controlSocket: controlSocket,
           ),
           onDone: () => _handleControlChannelDisconnect(
+            transferSeq: myTransferSeq,
             readyCompleter: readyCompleter,
             doneCompleter: doneCompleter,
             controlSocket: controlSocket,
@@ -555,7 +656,7 @@ class SenderController {
         ),
       );
 
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: "Waiting for ${_currentTargetDeviceName ?? 'Receiver'} to accept...",
           fileName: originalName,
@@ -581,6 +682,8 @@ class SenderController {
       final int acceptedStreams =
           ((readyResponse["streams"] as num?)?.toInt() ?? 1).clamp(1, 4);
       final int? readyDataPort = (readyResponse["dataPort"] as num?)?.toInt();
+      final String? readyDataToken =
+          (readyResponse["dataToken"] as String?)?.trim();
       final int? readyFreqMhz = (readyResponse["freqMhz"] as num?)?.toInt();
       if (readyFreqMhz != null && readyFreqMhz > 0) {
         onPeerReportedFrequency?.call(readyFreqMhz);
@@ -664,7 +767,7 @@ class SenderController {
       }
 
       stopwatch.start();
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: "Sending files...",
           fileName: originalName,
@@ -679,7 +782,7 @@ class SenderController {
       void reportBytesSent(int deltaBytes, String activeFileName) {
         sentBytes += deltaBytes;
         speedTracker.recordBytes(deltaBytes, activeFileName, (speed, fileName) {
-          onUpdate(
+          emitUpdate(
             TransferModel(
               speed: speed,
               transferred: sentBytes / 1024 / 1024,
@@ -701,15 +804,15 @@ class SenderController {
 
         Future<Socket> acquireWorkerSocket(int workerIdx) async {
           if (listenForReverseReceiver) {
-            if (_reverseUnclaimedData.isNotEmpty) {
-              return _reverseUnclaimedData.removeAt(0);
+            if (localReverseUnclaimedData.isNotEmpty) {
+              return localReverseUnclaimedData.removeAt(0);
             }
             final c = Completer<Socket>();
-            _reverseDataWaiters.addLast(c);
+            localReverseDataWaiters.addLast(c);
             return c.future.timeout(
               const Duration(seconds: 15),
               onTimeout: () {
-                _reverseDataWaiters.remove(c);
+                localReverseDataWaiters.remove(c);
                 throw TimeoutException(
                   'Timed out waiting for reverse data worker',
                 );
@@ -717,19 +820,64 @@ class SenderController {
             );
           }
 
+          final bool allowFastDataPort =
+              !useTls ||
+              (isPrivateDirectLinkProvider?.call() ?? false) ||
+              SmartLinkEvaluator.isPrivateDirectLinkIp(targetIp);
           final bool useFastDataPort =
-              readyDataPort != null && readyDataPort > 0;
-          final sock = await connectTransferSocket(
-            host: targetIp,
-            port: useFastDataPort ? readyDataPort : port,
-            useTls: useFastDataPort ? false : useTls,
-            timeout: const Duration(
-              seconds: AppConstants.connectionTimeoutSeconds,
-            ),
-            expectedPeerFingerprint: useFastDataPort ? null : observedPeerFp,
-          );
+              allowFastDataPort && readyDataPort != null && readyDataPort > 0;
+          Socket sock;
+          if (useFastDataPort) {
+            try {
+              sock = await connectTransferSocket(
+                host: targetIp,
+                port: readyDataPort,
+                useTls: false,
+                timeout: const Duration(
+                  seconds: AppConstants.connectionTimeoutSeconds,
+                ),
+              );
+            } on SocketException {
+              sock = await connectTransferSocket(
+                host: targetIp,
+                port: port,
+                useTls: useTls,
+                timeout: const Duration(
+                  seconds: AppConstants.connectionTimeoutSeconds,
+                ),
+                expectedPeerFingerprint: observedPeerFp,
+              );
+            } on TimeoutException {
+              sock = await connectTransferSocket(
+                host: targetIp,
+                port: port,
+                useTls: useTls,
+                timeout: const Duration(
+                  seconds: AppConstants.connectionTimeoutSeconds,
+                ),
+                expectedPeerFingerprint: observedPeerFp,
+              );
+            }
+          } else {
+            sock = await connectTransferSocket(
+              host: targetIp,
+              port: port,
+              useTls: useTls,
+              timeout: const Duration(
+                seconds: AppConstants.connectionTimeoutSeconds,
+              ),
+              expectedPeerFingerprint: observedPeerFp,
+            );
+          }
           sock.write(
-            '${jsonEncode({"v": 2, "role": "data", "sessionId": sessionId, "workerIndex": workerIdx})}\n',
+            '${jsonEncode({
+              "v": 2,
+              "role": "data",
+              "sessionId": sessionId,
+              "workerIndex": workerIdx,
+              if (readyDataToken != null && readyDataToken.isNotEmpty)
+                "dataToken": readyDataToken,
+            })}\n',
           );
           await sock.flush();
           return sock;
@@ -745,13 +893,13 @@ class SenderController {
         void abortWorkersImmediately(Object error) {
           sessionAborted = true;
           firstWorkerError ??= error;
-          for (final waiter in _reverseDataWaiters.toList()) {
+          for (final waiter in localReverseDataWaiters.toList()) {
             if (!waiter.isCompleted) {
               waiter.completeError(error);
             }
           }
-          _reverseDataWaiters.clear();
-          for (final ws in _activeWorkerSockets.toList()) {
+          localReverseDataWaiters.clear();
+          for (final ws in localWorkerSockets.toList()) {
             try {
               ws.destroy();
             } catch (_) {}
@@ -769,7 +917,7 @@ class SenderController {
                 workerSocket.destroy();
                 return;
               }
-              _activeWorkerSockets.add(workerSocket);
+              localWorkerSockets.add(workerSocket);
               int? cachedFileIdx;
               int? cachedRafCursor;
               int buffered = 0;
@@ -861,7 +1009,7 @@ class SenderController {
             } finally {
               await cachedRaf?.close();
               if (workerSocket != null) {
-                _activeWorkerSockets.remove(workerSocket);
+                localWorkerSockets.remove(workerSocket);
                 if (isWorkerAborted()) {
                   workerSocket.destroy();
                 } else {
@@ -884,7 +1032,7 @@ class SenderController {
         // Legacy v1 single-socket raw payload pump
         int bytesBuffered = 0;
         for (final f in fileList) {
-          if (_isCancelled) throw "Transfer Cancelled";
+          if (isTransferAborted()) throw "Transfer Cancelled";
           final File fileToRead = File(f["absPath"] as String);
           final int fileSize = f["size"] as int;
           if (fileSize == 0) {
@@ -896,7 +1044,7 @@ class SenderController {
           if (fileSize <= 64 * 1024) {
             try {
               final bytes = await fileToRead.readAsBytes();
-              if (_isCancelled) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw "Transfer Cancelled";
               if (bytes.length != fileSize) {
                 throw "File '${p.basename(f["absPath"] as String)}' changed on disk during transfer.";
               }
@@ -910,7 +1058,7 @@ class SenderController {
               }
               reportBytesSent(bytes.length, p.basename(f["path"] as String));
             } catch (e) {
-              if (_isCancelled) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw "Transfer Cancelled";
               if (e is SocketException ||
                   e.toString().contains("reset by peer")) {
                 throw "Receiver disconnected during transfer.";
@@ -920,7 +1068,7 @@ class SenderController {
           } else {
             final reader = fileToRead.openRead();
             await for (final chunk in reader) {
-              if (_isCancelled) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw "Transfer Cancelled";
               bytesSentForFile += chunk.length;
               if (bytesSentForFile > fileSize) {
                 throw "File '${p.basename(f["absPath"] as String)}' grew on disk during transfer.";
@@ -933,7 +1081,7 @@ class SenderController {
                   bytesBuffered = 0;
                 }
               } catch (e) {
-                if (_isCancelled) throw "Transfer Cancelled";
+                if (isTransferAborted()) throw "Transfer Cancelled";
                 if (e is SocketException ||
                     e.toString().contains("reset by peer")) {
                   throw "Receiver disconnected during transfer.";
@@ -941,7 +1089,7 @@ class SenderController {
                 rethrow;
               }
 
-              if (_isCancelled) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw "Transfer Cancelled";
               reportBytesSent(chunk.length, p.basename(f["path"] as String));
             }
             if (bytesSentForFile != fileSize) {
@@ -957,7 +1105,7 @@ class SenderController {
       final double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
       final double avg = elapsedSec > 0.001 ? (finalMB / elapsedSec) : 0.0;
 
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: "Finishing up...",
           fileName: originalName,
@@ -986,7 +1134,7 @@ class SenderController {
         await controlSocket.close().timeout(const Duration(seconds: 1));
       } catch (_) {}
 
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: "Transfer Complete!",
           transferred: finalMB,
@@ -1000,7 +1148,7 @@ class SenderController {
       );
     } on PathAccessException catch (e) {
       final msg = "Error: $e";
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: msg,
           fileName: originalName ?? "",
@@ -1011,7 +1159,7 @@ class SenderController {
     } on HandshakeException catch (e) {
       final msg =
           "Security Alert: Peer identity verification failed (${e.message}).";
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: msg,
           fileName: originalName ?? "",
@@ -1021,7 +1169,7 @@ class SenderController {
       throw TransferSendException(msg, TransferPhase.failed);
     } on TlsException catch (e) {
       final msg = "Security Alert: TLS handshake failed (${e.message}).";
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: msg,
           fileName: originalName ?? "",
@@ -1033,7 +1181,10 @@ class SenderController {
       late final String terminalStatus;
       late final TransferPhase terminalPhase;
 
-      if (_isCancelled || e.toString().contains("Transfer Cancelled")) {
+      if (myTransferSeq != _activeTransferSeq) {
+        terminalStatus = "Transfer Cancelled";
+        terminalPhase = TransferPhase.cancelled;
+      } else if (_isCancelled || e.toString().contains("Transfer Cancelled")) {
         terminalStatus = _wasRejectedByReceiver
             ? (_cancelReason ??
                 "Transfer cancelled by ${_currentTargetDeviceName ?? 'Receiver'}")
@@ -1063,7 +1214,7 @@ class SenderController {
         terminalPhase = TransferPhase.failed;
       }
 
-      onUpdate(
+      emitUpdate(
         TransferModel(
           status: terminalStatus,
           transferred: sentBytes / 1024 / 1024,
@@ -1075,23 +1226,41 @@ class SenderController {
       );
       throw TransferSendException(terminalStatus, terminalPhase);
     } finally {
-      if (_reverseControlCompleter != null &&
-          !_reverseControlCompleter!.isCompleted) {
-        _reverseControlCompleter!.completeError('Transfer Cancelled');
+      final bool isCurrentSession = myTransferSeq == _activeTransferSeq;
+      if (localReadyCompleter != null && !localReadyCompleter.isCompleted) {
+        localReadyCompleter.completeError('Transfer Cancelled');
       }
-      _reverseControlCompleter = null;
-      for (final waiter in _reverseDataWaiters.toList()) {
+      if (localDoneCompleter != null && !localDoneCompleter.isCompleted) {
+        localDoneCompleter.completeError('Transfer Cancelled');
+      }
+      if (isCurrentSession) {
+        if (identical(_activeReadyCompleter, localReadyCompleter)) {
+          _activeReadyCompleter = null;
+        }
+        if (identical(_activeDoneCompleter, localDoneCompleter)) {
+          _activeDoneCompleter = null;
+        }
+      }
+      if (localReverseControlCompleter != null &&
+          !localReverseControlCompleter.isCompleted) {
+        localReverseControlCompleter.completeError('Transfer Cancelled');
+      }
+      if (isCurrentSession &&
+          identical(_reverseControlCompleter, localReverseControlCompleter)) {
+        _reverseControlCompleter = null;
+      }
+      for (final waiter in localReverseDataWaiters.toList()) {
         if (!waiter.isCompleted) {
           waiter.completeError('Transfer Cancelled');
         }
       }
-      _reverseDataWaiters.clear();
-      for (final sock in _reverseUnclaimedData) {
+      localReverseDataWaiters.clear();
+      for (final sock in localReverseUnclaimedData) {
         try {
           sock.destroy();
         } catch (_) {}
       }
-      _reverseUnclaimedData.clear();
+      localReverseUnclaimedData.clear();
 
       try {
         await reverseAcceptSub?.cancel();
@@ -1100,17 +1269,25 @@ class SenderController {
         await reverseFastAcceptSub?.cancel();
       } catch (_) {}
       try {
-        await _reverseSecureServer?.close();
+        await localReverseSecureServer?.close();
       } catch (_) {}
       try {
-        await _reversePlainServer?.close();
+        await localReversePlainServer?.close();
       } catch (_) {}
       try {
-        await _reverseFastDataServer?.close();
+        await localReverseFastDataServer?.close();
       } catch (_) {}
-      _reverseSecureServer = null;
-      _reversePlainServer = null;
-      _reverseFastDataServer = null;
+      if (isCurrentSession) {
+        if (identical(_reverseSecureServer, localReverseSecureServer)) {
+          _reverseSecureServer = null;
+        }
+        if (identical(_reversePlainServer, localReversePlainServer)) {
+          _reversePlainServer = null;
+        }
+        if (identical(_reverseFastDataServer, localReverseFastDataServer)) {
+          _reverseFastDataServer = null;
+        }
+      }
 
       try {
         await controlReader?.cancel();
@@ -1121,17 +1298,19 @@ class SenderController {
         } catch (_) {}
       }
       auxiliaryReaders.clear();
-      for (final ws in _activeWorkerSockets.toList()) {
+      for (final ws in localWorkerSockets.toList()) {
         try {
           ws.destroy();
         } catch (_) {}
       }
-      _activeWorkerSockets.clear();
+      localWorkerSockets.clear();
       try {
         controlSocket?.destroy();
       } catch (_) {}
-      _activeSocket = null;
-      if (myTransferSeq == _activeTransferSeq) {
+      if (isCurrentSession) {
+        if (identical(_activeSocket, controlSocket)) {
+          _activeSocket = null;
+        }
         _isCancelled = false;
       }
     }
@@ -1140,10 +1319,23 @@ class SenderController {
   /// Handles abrupt control socket errors/closures prior to terminal `DONE`
   /// completion so in-flight workers and reverse waiters abort immediately.
   void _handleControlChannelDisconnect({
+    required int transferSeq,
     required Completer<Map<String, dynamic>> readyCompleter,
     required Completer<void> doneCompleter,
     Socket? controlSocket,
   }) {
+    if (transferSeq != _activeTransferSeq) {
+      try {
+        controlSocket?.destroy();
+      } catch (_) {}
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.completeError("Transfer Cancelled");
+      }
+      if (!doneCompleter.isCompleted) {
+        doneCompleter.completeError("Transfer Cancelled");
+      }
+      return;
+    }
     if (readyCompleter.isCompleted && doneCompleter.isCompleted) {
       return;
     }
@@ -1154,6 +1346,7 @@ class SenderController {
     }
     _abortInflightTransport(
       "Receiver disconnected.",
+      transferSeq: transferSeq,
       controlSocket: controlSocket,
     );
     if (!readyCompleter.isCompleted) {
@@ -1167,7 +1360,17 @@ class SenderController {
   /// Tears down any pending reverse-connect waiters, unclaimed sockets,
   /// worker data sockets, and control socket immediately so the sender exits
   /// without waiting for socket timeouts when the receiver rejects or cancels.
-  void _abortInflightTransport(Object error, {Socket? controlSocket}) {
+  void _abortInflightTransport(
+    Object error, {
+    required int transferSeq,
+    Socket? controlSocket,
+  }) {
+    if (transferSeq != _activeTransferSeq) {
+      try {
+        controlSocket?.destroy();
+      } catch (_) {}
+      return;
+    }
     if (_reverseControlCompleter != null &&
         !_reverseControlCompleter!.isCompleted) {
       _reverseControlCompleter!.completeError(error);
@@ -1210,7 +1413,13 @@ class SenderController {
     required Socket incoming,
     required String expectedSessionId,
     String? expectedReverseToken,
-    required void Function(Socket socket, BufferedSocketReader reader)
+    String? Function()? expectedPeerIpProvider,
+    String? Function()? expectedDataTokenProvider,
+    required void Function(
+      Socket socket,
+      BufferedSocketReader reader,
+      bool peerSupportsDataAuth,
+    )
         onControlConnected,
     required void Function(
       int workerIndex,
@@ -1238,9 +1447,26 @@ class SenderController {
       }
       final role = res.header["role"] as String?;
       if (role == "reverse_control") {
-        onControlConnected(incoming, reader);
+        final bool peerSupportsDataAuth = res.header["dataAuth"] == true;
+        onControlConnected(incoming, reader, peerSupportsDataAuth);
       } else if (role == "data" &&
           res.header["sessionId"] == expectedSessionId) {
+        final expectedIp = expectedPeerIpProvider?.call();
+        if (expectedIp != null &&
+            expectedIp.isNotEmpty &&
+            incoming.remoteAddress.address != expectedIp) {
+          await reader.cancel();
+          incoming.destroy();
+          return;
+        }
+        final expectedToken = expectedDataTokenProvider?.call();
+        if (expectedToken != null &&
+            expectedToken.isNotEmpty &&
+            res.header["dataToken"] != expectedToken) {
+          await reader.cancel();
+          incoming.destroy();
+          return;
+        }
         final idx = (res.header["workerIndex"] as num?)?.toInt() ?? 0;
         onDataWorkerConnected(idx, incoming, reader);
       } else {
@@ -1283,15 +1509,19 @@ class SenderController {
         e.message.toLowerCase().contains('connection reset by peer');
   }
 
-  void _deliverReverseDataSocket(Socket sock) {
-    while (_reverseDataWaiters.isNotEmpty) {
-      final waiter = _reverseDataWaiters.removeFirst();
+  void _deliverReverseDataSocket(
+    Socket sock, {
+    required ListQueue<Completer<Socket>> waiters,
+    required List<Socket> unclaimed,
+  }) {
+    while (waiters.isNotEmpty) {
+      final waiter = waiters.removeFirst();
       if (!waiter.isCompleted) {
         waiter.complete(sock);
         return;
       }
     }
-    _reverseUnclaimedData.add(sock);
+    unclaimed.add(sock);
   }
 
   /// Fails a pending reverse-connect listener setup without marking the
@@ -1313,15 +1543,21 @@ class SenderController {
   /// Cancels an active send operation.
   void cancel({String? reason}) {
     _isCancelled = true;
-    _activeTransferSeq++;
     _cancelReason = reason;
+    final cancelErr = reason ?? 'Transfer Cancelled';
+    if (_activeReadyCompleter != null && !_activeReadyCompleter!.isCompleted) {
+      _activeReadyCompleter!.completeError(cancelErr);
+    }
+    if (_activeDoneCompleter != null && !_activeDoneCompleter!.isCompleted) {
+      _activeDoneCompleter!.completeError(cancelErr);
+    }
     if (_reverseControlCompleter != null &&
         !_reverseControlCompleter!.isCompleted) {
-      _reverseControlCompleter!.completeError(reason ?? 'Transfer Cancelled');
+      _reverseControlCompleter!.completeError(cancelErr);
     }
     for (final waiter in _reverseDataWaiters.toList()) {
       if (!waiter.isCompleted) {
-        waiter.completeError(reason ?? 'Transfer Cancelled');
+        waiter.completeError(cancelErr);
       }
     }
     _reverseDataWaiters.clear();

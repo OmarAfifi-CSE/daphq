@@ -94,8 +94,9 @@ class PeerRegistry {
         : 'legacy:${discovery.ip}';
 
     // Upgrade legacy IP entry if same IP now announces a v2 peerId.
+    bool removedLegacy = false;
     if (!key.startsWith('legacy:')) {
-      _peers.remove('legacy:${discovery.ip}');
+      removedLegacy = _peers.remove('legacy:${discovery.ip}') != null;
     }
 
     final existing = _peers[key];
@@ -173,8 +174,23 @@ class PeerRegistry {
       lastSeenBle: existing?.lastSeenBle,
     );
 
+    final bool materialChange =
+        removedLegacy ||
+        existing == null ||
+        existing.name != updated.name ||
+        existing.platform != updated.platform ||
+        existing.lanIp != updated.lanIp ||
+        existing.port != updated.port ||
+        existing.certFingerprint != updated.certFingerprint ||
+        existing.fingerprintPrefix != updated.fingerprintPrefix ||
+        existing.bleAddress != updated.bleAddress ||
+        existing.caps != updated.caps ||
+        existing.isTrusted != updated.isTrusted;
+
     _peers[key] = updated;
-    _emit();
+    if (materialChange) {
+      _emit();
+    }
     return updated;
   }
 
@@ -249,8 +265,22 @@ class PeerRegistry {
       lastSeenBle: timestamp,
     );
 
+    final bool materialChange =
+        existing == null ||
+        existing.name != updated.name ||
+        existing.platform != updated.platform ||
+        existing.lanIp != updated.lanIp ||
+        existing.port != updated.port ||
+        existing.certFingerprint != updated.certFingerprint ||
+        existing.fingerprintPrefix != updated.fingerprintPrefix ||
+        existing.bleAddress != updated.bleAddress ||
+        existing.caps != updated.caps ||
+        existing.isTrusted != updated.isTrusted;
+
     _peers[key] = updated;
-    _emit();
+    if (materialChange) {
+      _emit();
+    }
     return updated;
   }
 

@@ -57,6 +57,7 @@ class DirectControlRequest {
   final bool useReverseConnect;
   final int? frequencyMhz;
   final String? reverseToken;
+  final String? targetRequestId;
   final bool isIdentityVerified;
 
   const DirectControlRequest({
@@ -73,6 +74,7 @@ class DirectControlRequest {
     this.useReverseConnect = false,
     this.frequencyMhz,
     this.reverseToken,
+    this.targetRequestId,
     this.isIdentityVerified = false,
   });
 }
@@ -93,6 +95,7 @@ Future<Map<String, dynamic>> sendDirectControl({
   bool reverseConnect = false,
   int? frequencyMhz,
   String? reverseToken,
+  String? targetRequestId,
   Duration connectTimeout = const Duration(seconds: 4),
   Duration responseTimeout = const Duration(seconds: 15),
 }) async {
@@ -153,6 +156,7 @@ Future<Map<String, dynamic>> sendDirectControl({
       'hostIp': ?hostIp,
       'frequencyMhz': ?frequencyMhz,
       'reverseToken': ?reverseToken,
+      'targetRequestId': ?targetRequestId,
     };
 
     sock.write('${jsonEncode(payload)}\n');

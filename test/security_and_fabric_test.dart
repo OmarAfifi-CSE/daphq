@@ -315,6 +315,66 @@ void main() {
       expect(registry.currentPeers, isEmpty);
       registry.dispose();
     });
+
+    test('suppresses redundant stream emissions on BLE RSSI-only heartbeat updates', () async {
+      final registry = PeerRegistry();
+      addTearDown(registry.dispose);
+
+      var emissions = 0;
+      final sub = registry.peersStream.listen((_) => emissions++);
+      addTearDown(sub.cancel);
+
+      const beacon = BleBeaconPayload(
+        caps: PeerCapabilities(
+          tlsSupported: true,
+          direct5gHostCapable: true,
+          directClientCapable: true,
+          multiStreamSupported: true,
+          platform: PeerPlatform.android,
+        ),
+        peerId: 'aabbccddeeff0011',
+        fingerprintPrefix: '1122334455667788',
+        transferPort: 62004,
+        sessionNonce: 1,
+      );
+
+      final t0 = DateTime.now();
+      registry.upsertBleBeacon(
+        beacon,
+        bleAddress: '11:22:33:44:55:66',
+        deviceName: 'Pixel 9',
+        rssi: -50,
+        now: t0,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(emissions, 1);
+
+      // Pure RSSI/timestamp heartbeats must refresh TTL without spamming UI emits.
+      for (int i = 1; i <= 5; i++) {
+        registry.upsertBleBeacon(
+          beacon,
+          bleAddress: '11:22:33:44:55:66',
+          deviceName: 'Pixel 9',
+          rssi: -50 - i,
+          now: t0.add(Duration(seconds: i)),
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(emissions, 1);
+      expect(registry.currentPeers.first.rssi, -55);
+
+      // Material change (e.g. name update) MUST still emit immediately.
+      registry.upsertBleBeacon(
+        beacon,
+        bleAddress: '11:22:33:44:55:66',
+        deviceName: 'Pixel 9 Pro',
+        rssi: -52,
+        now: t0.add(const Duration(seconds: 6)),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(emissions, 2);
+      expect(registry.currentPeers.first.name, 'Pixel 9 Pro');
+    });
   });
 
   group('SmartLinkEvaluator & DirectNativeBridge', () {

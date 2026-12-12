@@ -153,15 +153,45 @@ class LinkPlan {
 class SmartLinkEvaluator {
   const SmartLinkEvaluator();
 
-  /// Returns true when [ip] belongs to a dedicated Hotspot subnet
+  /// Returns true when [ip] belongs to a dedicated Hotspot or Direct P2P subnet
   /// (`192.168.137.*` Windows Mobile Hotspot, `192.168.43.*` / `172.20.10.*`
-  /// Personal Hotspot). When the peer is already on a direct Hotspot subnet,
-  /// we transfer immediately over that Hotspot without tearing it down.
+  /// Personal Hotspot, `192.168.49.*` Android Wi-Fi Direct GO).
   static bool isDirectHotspotOrP2pSubnetIp(String? ip) {
     if (ip == null || ip.isEmpty) return false;
     return ip.startsWith('192.168.137.') ||
         ip.startsWith('192.168.43.') ||
         ip.startsWith('172.20.10.');
+  }
+
+  /// Returns true when [ip] is on any private point-to-point Direct Wi-Fi /
+  /// Hotspot subnet (including Android Wi-Fi Direct `192.168.49.*`).
+  static bool isPrivateDirectLinkIp(String? ip) {
+    if (ip == null || ip.isEmpty) return false;
+    return isDirectHotspotOrP2pSubnetIp(ip) || ip.startsWith('192.168.49.');
+  }
+
+  /// Single source of truth for reverse-connect direction across initial link
+  /// planning AND bidirectional host-role fallback:
+  /// - Android -> Windows: Windows always initiates outbound TCP (`true`)
+  ///   to avoid Windows Defender Public inbound firewall drops.
+  /// - Windows -> Android: Windows initiates outbound TCP (`false`).
+  /// - Same-OS (Android <-> Android, Windows <-> Windows): the host listens
+  ///   and the joining client connects outbound (`localHostsGo`), avoiding
+  ///   Android's unavailable `getDirectHostClients()` and Windows inbound blocks.
+  static bool resolveUseReverseConnect({
+    required bool localHostsGo,
+    required PeerPlatform localPlatform,
+    required PeerPlatform peerPlatform,
+  }) {
+    if (localPlatform == PeerPlatform.android &&
+        peerPlatform == PeerPlatform.windows) {
+      return true;
+    }
+    if (localPlatform == PeerPlatform.windows &&
+        peerPlatform == PeerPlatform.android) {
+      return false;
+    }
+    return localHostsGo;
   }
 
   LinkPlan planTransfer({
@@ -351,16 +381,11 @@ class SmartLinkEvaluator {
     }
 
     // Enforce outbound-from-Windows TCP initiation across all Android <-> Windows pairs.
-    final bool useReverseConnect;
-    if (localCaps.localPlatform == PeerPlatform.android &&
-        peer.platform == PeerPlatform.windows) {
-      useReverseConnect = true;
-    } else if (localCaps.localPlatform == PeerPlatform.windows &&
-        peer.platform == PeerPlatform.android) {
-      useReverseConnect = false;
-    } else {
-      useReverseConnect = localHostsGo;
-    }
+    final bool useReverseConnect = resolveUseReverseConnect(
+      localHostsGo: localHostsGo,
+      localPlatform: localCaps.localPlatform,
+      peerPlatform: peer.platform,
+    );
 
     return LinkPlan(
       strategy: strategy,

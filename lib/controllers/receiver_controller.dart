@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:storage_space/storage_space.dart';
 
 import '../core/app_constants.dart';
+import '../fabric/smart_link_evaluator.dart';
 import '../models/transfer_model.dart';
 import '../security/device_identity_service.dart';
 import 'v2_protocol_framing.dart';
@@ -231,6 +232,8 @@ class _V2ReceiveSession {
   static const int outOfOrderFallbackBytes = 2 * 1024 * 1024;
 
   final String sessionId;
+  final String? expectedPeerIp;
+  final String? expectedDataToken;
   final int expectedStreams;
   final List<_V2FileTarget> fileTargets;
   final int totalExpectedBytes;
@@ -256,6 +259,8 @@ class _V2ReceiveSession {
 
   _V2ReceiveSession({
     required this.sessionId,
+    this.expectedPeerIp,
+    this.expectedDataToken,
     required this.expectedStreams,
     required this.fileTargets,
     required this.totalExpectedBytes,
@@ -497,7 +502,9 @@ class ReceiverController {
     Future<Map<String, dynamic>> Function(DirectControlRequest request)?
         onDirectControlRequest,
     int? Function()? directFrequencyProvider,
+    bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
+    bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
   }) async {
     _isCancelled = false;
@@ -572,7 +579,9 @@ class ReceiverController {
             localIdentity: localIdentity,
             isTlsConnection: tlsContext != null,
             directFrequencyProvider: directFrequencyProvider,
+            isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
             onPeerReportedFrequency: onPeerReportedFrequency,
+            isBusyProvider: isBusyProvider,
             maxParallelStreams: maxParallelStreams,
           ),
         );
@@ -622,6 +631,7 @@ class ReceiverController {
     DeviceIdentity? localIdentity,
     Future<int?> Function()? freeBytesProvider,
     int? directFrequencyMhz,
+    bool isPrivateDirectLink = false,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     int maxParallelStreams = 4,
     void Function()? onDone,
@@ -703,6 +713,7 @@ class ReceiverController {
         '${jsonEncode({
           "v": 2,
           "role": "reverse_control",
+          "dataAuth": true,
           if (reverseAuthToken != null && reverseAuthToken.isNotEmpty)
             "reverseToken": reverseAuthToken,
           if (localIdentity != null) "receiverPeerId": localIdentity.peerId,
@@ -754,6 +765,10 @@ class ReceiverController {
         isTlsConnection: useTls,
         directFrequencyProvider:
             directFrequencyMhz != null ? () => directFrequencyMhz : null,
+        isPrivateDirectLinkProvider: () =>
+            isPrivateDirectLink ||
+            SmartLinkEvaluator.isPrivateDirectLinkIp(senderIp) ||
+            (directFrequencyMhz != null && directFrequencyMhz > 0),
         onPeerReportedFrequency: onPeerReportedFrequency,
         maxParallelStreams: maxParallelStreams,
         reverseConnectTarget: (
@@ -808,7 +823,9 @@ class ReceiverController {
     required DeviceIdentity? localIdentity,
     required bool isTlsConnection,
     int? Function()? directFrequencyProvider,
+    bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
+    bool Function()? isBusyProvider,
     required int maxParallelStreams,
   }) async {
     try {
@@ -832,7 +849,17 @@ class ReceiverController {
       if (header["role"] == "data") {
         final session = _activeV2Session;
         final String? sid = header["sessionId"] as String?;
-        if (session == null || sid != session.sessionId || session.aborted) {
+        final bool ipAllowed = session?.expectedPeerIp == null ||
+            session!.expectedPeerIp!.isEmpty ||
+            client.remoteAddress.address == session.expectedPeerIp;
+        final bool tokenAllowed = session?.expectedDataToken == null ||
+            session!.expectedDataToken!.isEmpty ||
+            header["dataToken"] == session.expectedDataToken;
+        if (session == null ||
+            sid != session.sessionId ||
+            session.aborted ||
+            !ipAllowed ||
+            !tokenAllowed) {
           try {
             client.write(
               "${jsonEncode({"status": "REJECTED", "reason": "INVALID_SESSION"})}\n",
@@ -858,7 +885,10 @@ class ReceiverController {
         return;
       }
 
-      if (_hasActiveTransfer || _activeClient != null || _activeSink != null) {
+      if (_hasActiveTransfer ||
+          _activeClient != null ||
+          _activeSink != null ||
+          (isBusyProvider?.call() ?? false)) {
         try {
           client.write(
             "${jsonEncode({"status": "REJECTED", "reason": "BUSY"})}\n",
@@ -892,6 +922,7 @@ class ReceiverController {
         localIdentity: localIdentity,
         isTlsConnection: isTlsConnection,
         directFrequencyProvider: directFrequencyProvider,
+        isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
         onPeerReportedFrequency: onPeerReportedFrequency,
         maxParallelStreams: maxParallelStreams,
       );
@@ -1027,6 +1058,7 @@ class ReceiverController {
       useReverseConnect: header['reverseConnect'] == true,
       frequencyMhz: (header['frequencyMhz'] as num?)?.toInt(),
       reverseToken: header['reverseToken'] as String?,
+      targetRequestId: header['targetRequestId'] as String?,
       isIdentityVerified: true,
     );
 
@@ -1054,6 +1086,7 @@ class ReceiverController {
     required DeviceIdentity? localIdentity,
     required bool isTlsConnection,
     int? Function()? directFrequencyProvider,
+    bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     required int maxParallelStreams,
     ({
@@ -1076,10 +1109,6 @@ class ReceiverController {
       final List<Future<void>> closeFutures = [];
 
       lastReceivedMetadata = metadata;
-      final int? metaFreqMhz = (metadata["freqMhz"] as num?)?.toInt();
-      if (metaFreqMhz != null && metaFreqMhz > 0) {
-        onPeerReportedFrequency?.call(metaFreqMhz);
-      }
       originalName = metadata["fileName"]?.toString();
       _currentSenderDeviceName =
           metadata["senderDeviceName"]?.toString() ?? "the other device";
@@ -1268,7 +1297,29 @@ class ReceiverController {
 
       final speedTracker = TransferSpeedTracker();
 
+      final String expectedControlPeerIp = client.remoteAddress.address;
+      final bool isPrivateDirectLink =
+          SmartLinkEvaluator.isPrivateDirectLinkIp(expectedControlPeerIp) ||
+          (isPrivateDirectLinkProvider?.call() ?? false);
+      // Only propagate peer-reported link frequency AFTER auth succeeds and
+      // ONLY on verified private Direct P2P / Hotspot links — never allow
+      // Router LAN metadata to poison local Direct link state.
+      if (isPrivateDirectLink) {
+        final int? metaFreqMhz = (metadata["freqMhz"] as num?)?.toInt();
+        if (metaFreqMhz != null && metaFreqMhz > 0) {
+          onPeerReportedFrequency?.call(metaFreqMhz);
+        }
+      }
+
+      String? readyDataToken;
       if (acceptedStreams > 1 && sessionId != null) {
+        final bool allowPlainFastDataPort =
+            !isTlsConnection || isPrivateDirectLink;
+        if (reverseConnectTarget == null &&
+            isTlsConnection &&
+            metadata["dataAuth"] == true) {
+          readyDataToken = generateTransferSessionId();
+        }
         final List<_V2FileTarget> targets = <_V2FileTarget>[];
         for (var i = 0; i < rawFiles.length; i++) {
           final fileMeta = rawFiles[i];
@@ -1294,6 +1345,8 @@ class ReceiverController {
 
         v2Session = _V2ReceiveSession(
           sessionId: sessionId,
+          expectedPeerIp: expectedControlPeerIp,
+          expectedDataToken: readyDataToken,
           expectedStreams: acceptedStreams,
           fileTargets: targets,
           totalExpectedBytes: totalExpectedBytes,
@@ -1320,7 +1373,11 @@ class ReceiverController {
             });
           },
         );
-        if (reverseConnectTarget == null) {
+        // Never downgrade shared Router LAN TLS transfers to plaintext TCP;
+        // only bind the ephemeral fast data port on private WPA2-PSK Direct
+        // P2P / Hotspot links (or plain non-TLS sessions), and pin both
+        // peer IP and TLS-exchanged dataToken on every worker connection.
+        if (reverseConnectTarget == null && allowPlainFastDataPort) {
           try {
             final fastSrv = await ServerSocket.bind(
               InternetAddress.anyIPv4,
@@ -1330,6 +1387,10 @@ class ReceiverController {
             v2Session.fastDataServer = fastSrv;
             v2Session.fastDataSub = fastSrv.listen(
               (Socket dataClient) {
+                if (dataClient.remoteAddress.address != expectedControlPeerIp) {
+                  dataClient.destroy();
+                  return;
+                }
                 unawaited(() async {
                   final dataReader = BufferedSocketReader(dataClient);
                   try {
@@ -1345,8 +1406,12 @@ class ReceiverController {
                       return;
                     }
                     final Map<String, dynamic> hdr = headerResult.header;
+                    final bool tokenOk =
+                        readyDataToken == null ||
+                        hdr["dataToken"] == readyDataToken;
                     if (hdr["role"] != "data" ||
                         hdr["sessionId"] != v2Session!.sessionId ||
+                        !tokenOk ||
                         v2Session.aborted) {
                       try {
                         dataClient.write(
@@ -1407,6 +1472,8 @@ class ReceiverController {
             if (requestedVersion >= 2) "streams": acceptedStreams,
             if (readyFastDataPort != null && readyFastDataPort > 0)
               "dataPort": readyFastDataPort,
+            if (readyDataToken != null && readyDataToken.isNotEmpty)
+              "dataToken": readyDataToken,
             if (readyFreqMhz != null && readyFreqMhz > 0) "freqMhz": readyFreqMhz,
             if (requestedVersion >= 2 && localIdentity != null)
               "receiverPeerId": localIdentity.peerId,
@@ -1427,8 +1494,18 @@ class ReceiverController {
         final activeV2 = v2Session;
         if (reverseConnectTarget != null) {
           final int? fastDataPort = (metadata["dataPort"] as num?)?.toInt();
+          final String? metaDataToken =
+              (metadata["dataToken"] as String?)?.trim();
+          final bool isPrivateReverseTarget =
+              !reverseConnectTarget.useTls ||
+              SmartLinkEvaluator.isPrivateDirectLinkIp(
+                reverseConnectTarget.ip,
+              ) ||
+              (isPrivateDirectLinkProvider?.call() ?? false);
           final bool useFastRawData =
-              fastDataPort != null && fastDataPort > 0;
+              isPrivateReverseTarget &&
+              fastDataPort != null &&
+              fastDataPort > 0;
           if (!useFastRawData &&
               reverseConnectTarget.useTls &&
               (reverseConnectTarget.expectedFingerprint == null ||
@@ -1441,15 +1518,44 @@ class ReceiverController {
             final workerIdx = w;
             unawaited(() async {
               try {
-                final workerSocket = await connectTransferSocket(
-                  host: reverseConnectTarget.ip,
-                  port: useFastRawData ? fastDataPort : reverseConnectTarget.port,
-                  useTls: useFastRawData ? false : reverseConnectTarget.useTls,
-                  timeout: const Duration(seconds: 15),
-                  expectedPeerFingerprint: useFastRawData
-                      ? null
-                      : reverseConnectTarget.expectedFingerprint,
-                );
+                Socket workerSocket;
+                if (useFastRawData) {
+                  try {
+                    workerSocket = await connectTransferSocket(
+                      host: reverseConnectTarget.ip,
+                      port: fastDataPort,
+                      useTls: false,
+                      timeout: const Duration(seconds: 15),
+                    );
+                  } on SocketException {
+                    workerSocket = await connectTransferSocket(
+                      host: reverseConnectTarget.ip,
+                      port: reverseConnectTarget.port,
+                      useTls: reverseConnectTarget.useTls,
+                      timeout: const Duration(seconds: 15),
+                      expectedPeerFingerprint:
+                          reverseConnectTarget.expectedFingerprint,
+                    );
+                  } on TimeoutException {
+                    workerSocket = await connectTransferSocket(
+                      host: reverseConnectTarget.ip,
+                      port: reverseConnectTarget.port,
+                      useTls: reverseConnectTarget.useTls,
+                      timeout: const Duration(seconds: 15),
+                      expectedPeerFingerprint:
+                          reverseConnectTarget.expectedFingerprint,
+                    );
+                  }
+                } else {
+                  workerSocket = await connectTransferSocket(
+                    host: reverseConnectTarget.ip,
+                    port: reverseConnectTarget.port,
+                    useTls: reverseConnectTarget.useTls,
+                    timeout: const Duration(seconds: 15),
+                    expectedPeerFingerprint:
+                        reverseConnectTarget.expectedFingerprint,
+                  );
+                }
                 workerSocket.write(
                   '${jsonEncode({
                     "v": 2,
@@ -1459,6 +1565,8 @@ class ReceiverController {
                     if (reverseConnectTarget.reverseToken != null &&
                         reverseConnectTarget.reverseToken!.isNotEmpty)
                       "reverseToken": reverseConnectTarget.reverseToken,
+                    if (metaDataToken != null && metaDataToken.isNotEmpty)
+                      "dataToken": metaDataToken,
                   })}\n',
                 );
                 await workerSocket.flush();
@@ -1819,7 +1927,8 @@ class ReceiverController {
             saveDirectory,
             dirEntry,
           );
-          if (!createdDirs.contains(dirPath)) {
+          if (!createdDirs.contains(dirPath) &&
+              !FileSystemEntity.isFileSync(dirPath)) {
             Directory(dirPath).createSync(recursive: true);
             createdDirs.add(dirPath);
           }
@@ -2196,21 +2305,31 @@ class ReceiverController {
       return;
     }
 
-    final Map<String, String> rootRemap = {};
+    final Map<String, String> dirRootRemap = {};
     final Set<String> reservedLower = {};
     final List<List<String>> parsedSegments = [];
 
-    String remapRoot(String rawRoot) {
-      final existing = rootRemap[rawRoot];
+    String remapDirRoot(String rawRoot) {
+      final existing = dirRootRemap[rawRoot];
       if (existing != null) return existing;
       final String uniqueRoot = _generateUniquePath(
         saveDirectory,
         rawRoot,
         reservedLower: reservedLower,
       );
-      rootRemap[rawRoot] = uniqueRoot;
+      dirRootRemap[rawRoot] = uniqueRoot;
       reservedLower.add(uniqueRoot.toLowerCase());
       return uniqueRoot;
+    }
+
+    String allocateStandaloneFile(String rawName) {
+      final String uniqueName = _generateUniquePath(
+        saveDirectory,
+        rawName,
+        reservedLower: reservedLower,
+      );
+      reservedLower.add(uniqueName.toLowerCase());
+      return uniqueName;
     }
 
     for (final fMeta in files) {
@@ -2220,13 +2339,19 @@ class ReceiverController {
       }
       final segments = p.posix.split(safeRel);
       parsedSegments.add(segments);
-      remapRoot(segments.first);
+      if (segments.length > 1) {
+        remapDirRoot(segments.first);
+      }
     }
 
     final Set<String> seenTargetsLower = {};
     for (int i = 0; i < files.length; i++) {
       final segments = parsedSegments[i];
-      segments[0] = rootRemap[segments.first]!;
+      if (segments.length == 1) {
+        segments[0] = allocateStandaloneFile(segments.first);
+      } else {
+        segments[0] = dirRootRemap[segments.first]!;
+      }
       String candidateRel = segments.join('/');
 
       if (!seenTargetsLower.add(candidateRel.toLowerCase())) {
@@ -2249,6 +2374,7 @@ class ReceiverController {
 
     if (hasEmptyDirs) {
       final List<String> sanitizedEmptyDirs = <String>[];
+      final Set<String> seenDirsLower = <String>{};
       for (final dirEntry in rawEmptyDirs) {
         if (dirEntry is! String) {
           throw "Security: rejected an unsafe directory path in the transfer metadata.";
@@ -2258,8 +2384,26 @@ class ReceiverController {
           throw "Security: rejected an unsafe directory path in the transfer metadata.";
         }
         final segments = p.posix.split(safeRel);
-        segments[0] = remapRoot(segments.first);
-        sanitizedEmptyDirs.add(segments.join('/'));
+        segments[0] = remapDirRoot(segments.first);
+        // Ensure no ancestor segment (nor the leaf itself) collides with any file path.
+        final resolved = <String>[];
+        for (int s = 0; s < segments.length; s++) {
+          String seg = segments[s];
+          String prefix = resolved.isEmpty ? seg : '${resolved.join('/')}/$seg';
+          int counter = 1;
+          while (seenTargetsLower.contains(prefix.toLowerCase()) ||
+              (s == segments.length - 1 &&
+                  seenDirsLower.contains(prefix.toLowerCase()))) {
+            seg = '${segments[s]} ($counter)';
+            prefix = resolved.isEmpty ? seg : '${resolved.join('/')}/$seg';
+            counter++;
+          }
+          resolved.add(seg);
+        }
+        final candidateDir = resolved.join('/');
+        if (seenDirsLower.add(candidateDir.toLowerCase())) {
+          sanitizedEmptyDirs.add(candidateDir);
+        }
       }
       metadata["emptyDirs"] = sanitizedEmptyDirs;
     }
@@ -2397,7 +2541,12 @@ class ReceiverController {
   }
 
   static String _sanitizeFileName(String name) {
-    String sanitized = name.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+    // Strip ASCII control characters (0x00-0x1F) and Windows-illegal characters,
+    // then trim trailing spaces/dots (which Win32 silently drops and can mask
+    // reserved device names like "CON " or cause "Report." to overwrite "Report").
+    String sanitized = name
+        .replaceAll(RegExp(r'[\x00-\x1F<>:"/\\|?*]'), '_')
+        .replaceAll(RegExp(r'[. ]+$'), '');
 
     final reserved = RegExp(
       r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$',
