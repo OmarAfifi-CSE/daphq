@@ -3,18 +3,18 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:window_manager/window_manager.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'views/home_page.dart';
 import 'cubits/transfer_cubit.dart';
 import 'core/app_constants.dart';
 import 'core/app_colors.dart';
+import 'core/desktop_window_helper.dart';
 import 'services/sharing_service.dart';
 import 'services/desktop_integration_service.dart';
 
@@ -106,27 +106,34 @@ void main(List<String> args) async {
   }
 
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-    await windowManager.ensureInitialized();
-    WindowOptions windowOptions = const WindowOptions(
-      size: Size(AppConstants.windowWidth, AppConstants.windowHeight),
-      minimumSize: Size(
+    DesktopWindowHelper.configureStartupWindow(
+      size: const Size(AppConstants.windowWidth, AppConstants.windowHeight),
+      minimumSize: const Size(
         AppConstants.windowMinWidth,
         AppConstants.windowMinHeight,
       ),
       center: true,
       backgroundColor: Colors.transparent,
       skipTaskbar: false,
-      titleBarStyle: TitleBarStyle.hidden,
       title: 'Daphq',
     );
-    windowManager.waitUntilReadyToShow(windowOptions, () async {
-      await windowManager.center();
-      await windowManager.show();
-      await windowManager.focus();
-    });
   }
 
   runApp(const DaphqApp());
+
+  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    DesktopWindowHelper.scheduleStartupConfiguration(
+      size: const Size(AppConstants.windowWidth, AppConstants.windowHeight),
+      minimumSize: const Size(
+        AppConstants.windowMinWidth,
+        AppConstants.windowMinHeight,
+      ),
+      center: true,
+      backgroundColor: Colors.transparent,
+      skipTaskbar: false,
+      title: 'Daphq',
+    );
+  }
 
   // Add initial args if any
   if (args.isNotEmpty && Platform.isWindows) {

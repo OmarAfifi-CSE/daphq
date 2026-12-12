@@ -1,12 +1,13 @@
 import 'dart:io';
 import 'dart:ui';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:window_manager/window_manager.dart';
+import '../../../core/desktop_window_helper.dart';
+import '../../../core/picked_directory_resolver.dart';
 import '../../../cubits/transfer_cubit.dart';
 import '../../../cubits/transfer_state.dart';
 import '../../../core/app_colors.dart';
@@ -229,8 +230,10 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
                                 _,
                               ) async {
                                 try {
+                                  final Uri? uri =
+                                      await FilePicker.pickDirectory();
                                   final String? path =
-                                      await FilePicker.getDirectoryPath();
+                                      resolvePickedDirectoryPath(uri);
                                   if (path != null && mounted) {
                                     cubit.setReceiveFolder(path);
                                   }
@@ -238,9 +241,7 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
                                   if (Platform.isWindows ||
                                       Platform.isMacOS ||
                                       Platform.isLinux) {
-                                    try {
-                                      await windowManager.focus();
-                                    } catch (_) {}
+                                    await DesktopWindowHelper.focus();
                                   }
                                   if (mounted) {
                                     setState(() {

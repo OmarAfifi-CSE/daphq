@@ -6,7 +6,7 @@ import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import 'package:window_manager/window_manager.dart';
+import '../core/desktop_window_helper.dart';
 
 // Removed FFI Mutex definitions as they suffer from Dart GetLastError bugs
 
@@ -217,19 +217,9 @@ class DesktopIntegrationService {
 
   static Future<void> _focusAppWindow() async {
     try {
-      final bool isMinimized = await windowManager.isMinimized();
-      if (isMinimized) {
-        await windowManager.restore();
-      }
-
-      // Bypass Windows Focus Stealing Prevention
-      await windowManager.setAlwaysOnTop(true);
-      await windowManager.show();
-      await windowManager.focus();
-      await Future.delayed(const Duration(milliseconds: 100)); // Ensure it registers
-      await windowManager.setAlwaysOnTop(false);
+      await DesktopWindowHelper.bringToFront();
     } catch (e) {
-      debugPrint('DesktopIntegrationService: windowManager focus error: $e');
+      debugPrint('DesktopIntegrationService: window focus error: $e');
     }
   }
 
