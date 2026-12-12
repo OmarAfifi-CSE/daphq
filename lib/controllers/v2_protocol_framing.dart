@@ -693,8 +693,7 @@ class ChunkWorkStealer {
   int _fileIndex = 0;
   int _offset = 0;
 
-  ChunkWorkStealer(this._files, {int chunkSize = daphqChunkSizeBytes})
-      : _chunkSize = chunkSize;
+  ChunkWorkStealer(this._files, {this._chunkSize = daphqChunkSizeBytes});
 
   ChunkTask? nextTask() {
     while (_fileIndex < _files.length) {

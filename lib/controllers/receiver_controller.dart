@@ -26,6 +26,7 @@ class _V2FileTarget {
   final void Function(Object error)? onWriteError;
 
   int bytesReceived = 0;
+  int _writtenBytes = 0;
   final List<({int start, int end})> _writtenRanges = <({int start, int end})>[];
   final V2OrderedChunkCoalescer _coalescer = V2OrderedChunkCoalescer();
   RandomAccessFile? _raf;
@@ -127,7 +128,7 @@ class _V2FileTarget {
               allArrived || (shouldFallbackOutOfOrder?.call() ?? false),
         );
         if (batch == null) {
-          if (allArrived && _coalescer.isEmpty) {
+          if (allArrived && _coalescer.isEmpty && _writtenBytes == targetSize) {
             if (_raf != null) {
               await _raf!.flush();
               await _raf!.close();
@@ -156,6 +157,7 @@ class _V2FileTarget {
         for (final part in batch.parts) {
           await _raf!.writeFrom(part);
         }
+        _writtenBytes += batch.totalBytes;
         _lastWriteCursor = batch.offset + batch.totalBytes;
         onBytesWritten?.call(batch.totalBytes);
       }
@@ -462,6 +464,16 @@ class ReceiverController {
 
   TransferPhase currentPhase = TransferPhase.idle;
 
+  /// Returns true when the server socket is actively bound to `0.0.0.0`,
+  /// which automatically listens across newly added or switched IPv4 links.
+  bool get isListeningOnAnyIpv4 {
+    final secure = _secureServer;
+    if (secure != null) return secure.address == InternetAddress.anyIPv4;
+    final plain = _plainServer;
+    if (plain != null) return plain.address == InternetAddress.anyIPv4;
+    return false;
+  }
+
   /// Starts listening for incoming transfers over TCP or TLS (`tlsContext != null`).
   Future<void> startReceiver({
     required String saveDirectory,
@@ -633,19 +645,45 @@ class ReceiverController {
           ? expectedSenderFingerprint.trim().toLowerCase()
           : null;
 
-      controlSocket = await connectTransferSocket(
-        host: senderIp,
-        port: port,
-        useTls: useTls,
-        timeout: const Duration(seconds: 15),
-        expectedPeerFingerprint: pinnedSenderFp,
-        onVerifyPeerFingerprint: (useTls && pinnedSenderFp == null)
-            ? (actualFp) async {
-                pinnedSenderFp = actualFp.trim().toLowerCase();
-                return pinnedSenderFp!.isNotEmpty;
-              }
-            : null,
-      );
+      const int maxConnectAttempts = 6;
+      final DateTime connectDeadline =
+          DateTime.now().add(const Duration(seconds: 8));
+      for (int attempt = 0; attempt < maxConnectAttempts; attempt++) {
+        if (_isCancelled || _isActiveTransferCancelled) {
+          return;
+        }
+        try {
+          controlSocket = await connectTransferSocket(
+            host: senderIp,
+            port: port,
+            useTls: useTls,
+            timeout: const Duration(seconds: 6),
+            expectedPeerFingerprint: pinnedSenderFp,
+            onVerifyPeerFingerprint: (useTls && pinnedSenderFp == null)
+                ? (actualFp) async {
+                    pinnedSenderFp = actualFp.trim().toLowerCase();
+                    return pinnedSenderFp!.isNotEmpty;
+                  }
+                : null,
+          );
+          break;
+        } on HandshakeException {
+          rethrow;
+        } on TlsException {
+          rethrow;
+        } on SocketException {
+          if (attempt + 1 >= maxConnectAttempts ||
+              DateTime.now().isAfter(connectDeadline) ||
+              _isCancelled ||
+              _isActiveTransferCancelled) {
+            rethrow;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      }
+      if (controlSocket == null) {
+        return;
+      }
 
       if (_isCancelled || _isActiveTransferCancelled) {
         controlSocket.destroy();
@@ -727,7 +765,10 @@ class ReceiverController {
         ),
       );
     } catch (e) {
-      if (!bailedBecauseBusy && (ownsActiveSlot || !_hasActiveTransfer)) {
+      // Pre-header reverse connect/setup failures happen before any transfer
+      // session begins (e.g. while sender is already falling back to Router LAN).
+      // Only surface outer errors once a transfer session actually owns the slot.
+      if (!bailedBecauseBusy && ownsActiveSlot) {
         _handleOuterReceiverError(e, onUpdate);
       }
     } finally {
@@ -738,6 +779,13 @@ class ReceiverController {
         _activeClient = null;
         _activeClientReader = null;
         _activeSink = null;
+      } else {
+        try {
+          await reader?.cancel();
+        } catch (_) {}
+        try {
+          controlSocket?.destroy();
+        } catch (_) {}
       }
       if (!bailedBecauseBusy) {
         onDone?.call();
@@ -1744,7 +1792,21 @@ class ReceiverController {
 
       try {
         client.write('${jsonEncode({"s": "d"})}\n');
-        await client.flush();
+        await client.flush().timeout(
+          const Duration(milliseconds: 500),
+          onTimeout: () {},
+        );
+        // Gracefully close TLS/TCP and wait briefly for the sender to read "s":"d"
+        // and close its end BEFORE we emit TransferPhase.done (which may tear down
+        // the hosted Direct Wi-Fi AP) and before finally calls client.destroy().
+        await client.close().timeout(
+          const Duration(milliseconds: 250),
+          onTimeout: () {},
+        );
+        await Future.any<void>(<Future<void>>[
+          client.done.then<void>((_) {}, onError: (_) {}),
+          Future<void>.delayed(const Duration(milliseconds: 200)),
+        ]);
       } catch (_) {}
 
       stopwatch.stop();

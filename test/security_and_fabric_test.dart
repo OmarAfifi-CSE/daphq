@@ -1107,5 +1107,49 @@ void main() {
       expect(statuses, contains(ServiceStatus.recovering));
       expect(statuses.last, ServiceStatus.failed);
     });
+
+    test('setTransientStatusSuppressed hides noConnection/recovering during Direct Wi-Fi transitions and releases cleanly', () async {
+      final primaryPort = await reserveFreeUdpPort();
+      bool online = true;
+      final service = DiscoveryService(
+        candidatePorts: [primaryPort],
+        hasLocalNetwork: () async => online,
+        enableConnectivityListener: false,
+      );
+      addTearDown(service.dispose);
+
+      final statuses = <ServiceStatus>[];
+      final sub = service.statusStream.listen(statuses.add);
+      addTearDown(sub.cancel);
+
+      await service.startDiscovery('DirectTransitionHost', peerId: 'eeee111122223333');
+      expect(service.status, ServiceStatus.discovering);
+      statuses.clear();
+
+      // Suppress transient status flips while Direct Wi-Fi switches SSIDs.
+      service.setTransientStatusSuppressed(true);
+      online = false;
+      await service.forceReopen();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(
+        statuses.any(
+          (s) => s == ServiceStatus.noConnection || s == ServiceStatus.recovering,
+        ),
+        isFalse,
+      );
+      expect(service.status, ServiceStatus.discovering);
+
+      // Releasing suppression with a short grace window surfaces genuine offline state afterward.
+      final offlineFuture = service.statusStream
+          .firstWhere((s) => s == ServiceStatus.noConnection)
+          .timeout(const Duration(seconds: 3));
+      service.setTransientStatusSuppressed(
+        false,
+        releaseGrace: const Duration(milliseconds: 60),
+      );
+      await offlineFuture;
+      expect(service.status, ServiceStatus.noConnection);
+    });
   });
 }

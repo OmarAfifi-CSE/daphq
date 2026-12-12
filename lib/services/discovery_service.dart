@@ -19,19 +19,16 @@ class DiscoveryService {
     UdpSocketBinder? socketBinder,
     List<int>? candidatePorts,
     Future<bool> Function()? hasLocalNetwork,
-    bool enableConnectivityListener = true,
-    bool filterLocalIpPackets = true,
-    Duration? conflictRetryDelay,
+    this._enableConnectivityListener = true,
+    this._filterLocalIpPackets = true,
+    this._conflictRetryDelay,
   })  : _socketBinder = socketBinder ?? _defaultSocketBinder,
         _candidatePorts = List<int>.unmodifiable(
           (candidatePorts == null || candidatePorts.isEmpty)
               ? AppConstants.discoveryPorts
               : candidatePorts,
         ),
-        _hasLocalNetworkOverride = hasLocalNetwork,
-        _enableConnectivityListener = enableConnectivityListener,
-        _filterLocalIpPackets = filterLocalIpPackets,
-        _conflictRetryDelay = conflictRetryDelay;
+        _hasLocalNetworkOverride = hasLocalNetwork;
 
   static Future<RawDatagramSocket> _defaultSocketBinder(
     dynamic host,
@@ -72,6 +69,7 @@ class DiscoveryService {
   Timer? _reopenTimer;
   Timer? _watchdogTimer;
   Timer? _connectivityPollTimer;
+  Timer? _suppressGraceTimer;
   StreamSubscription? _connectivitySubscription;
 
   final Set<String> _localIps = {};
@@ -83,6 +81,7 @@ class DiscoveryService {
   bool isDiscoverable = true;
   bool _running = false;
   bool _broadcastPaused = false;
+  bool _suppressTransientStatus = false;
   bool _isReopening = false;
   bool _watchdogActive = false;
   int _retryCount = 0;
@@ -96,6 +95,42 @@ class DiscoveryService {
     _broadcastPaused = paused;
   }
 
+  /// Suppresses transient `noConnection` / `recovering` UI banner emissions
+  /// during planned Direct Wi-Fi SSID switches and post-transfer router
+  /// re-association, while continuing background socket recovery silently.
+  void setTransientStatusSuppressed(
+    bool suppressed, {
+    Duration releaseGrace = const Duration(seconds: 6),
+  }) {
+    _suppressGraceTimer?.cancel();
+    _suppressGraceTimer = null;
+    if (suppressed) {
+      _suppressTransientStatus = true;
+      return;
+    }
+    if (!_suppressTransientStatus) return;
+    if (releaseGrace <= Duration.zero) {
+      _releaseTransientSuppression();
+      return;
+    }
+    _suppressGraceTimer = Timer(releaseGrace, _releaseTransientSuppression);
+  }
+
+  Future<void> _releaseTransientSuppression() async {
+    _suppressGraceTimer = null;
+    _suppressTransientStatus = false;
+    if (!_running || _statusController.isClosed) return;
+    if (await _hasLocalNetwork()) {
+      if (!_running || _statusController.isClosed) return;
+      if (_sockets.isEmpty && _lastDeviceName != null) {
+        await _openSocket(_lastDeviceName!);
+      }
+    } else if (_running && !_suppressTransientStatus) {
+      _updateStatus(ServiceStatus.noConnection);
+      _safeCloseSocket();
+    }
+  }
+
   Stream<List<DiscoveryModel>> get devicesStream => _devicesController.stream;
   Stream<DiscoveryModel> get heartbeatStream => _heartbeatController.stream;
   Stream<ServiceStatus> get statusStream => _statusController.stream;
@@ -103,6 +138,14 @@ class DiscoveryService {
   void _updateStatus(ServiceStatus status) {
     if (_statusController.isClosed) return;
     if (!_running && status != ServiceStatus.idle) return;
+    if (_suppressTransientStatus &&
+        (status == ServiceStatus.noConnection ||
+            status == ServiceStatus.recovering)) {
+      if (_running && status == ServiceStatus.noConnection) {
+        _startConnectivityPolling();
+      }
+      return;
+    }
     _status = status;
     _statusController.add(status);
 
@@ -119,7 +162,9 @@ class DiscoveryService {
     _connectivityPollTimer = Timer.periodic(const Duration(seconds: 3), (
       timer,
     ) async {
-      if (!_running || _status != ServiceStatus.noConnection) {
+      if (!_running ||
+          (_status != ServiceStatus.noConnection &&
+              !(_suppressTransientStatus && _sockets.isEmpty))) {
         timer.cancel();
         return;
       }
@@ -220,12 +265,15 @@ class DiscoveryService {
     _cleanupTimer?.cancel();
     _watchdogTimer?.cancel();
     _connectivityPollTimer?.cancel();
+    _suppressGraceTimer?.cancel();
+    _suppressTransientStatus = false;
     await _connectivitySubscription?.cancel();
     _reopenTimer =
         _broadcastTimer =
         _cleanupTimer =
         _watchdogTimer =
-        _connectivityPollTimer = null;
+        _connectivityPollTimer =
+        _suppressGraceTimer = null;
     _connectivitySubscription = null;
     _safeCloseSocket();
   }
@@ -386,9 +434,7 @@ class DiscoveryService {
     return null;
   }
 
-  Future<bool> _hasLocalNetwork() async {
-    final override = _hasLocalNetworkOverride;
-    if (override != null) return override();
+  static Future<bool> hasActiveLocalNetwork() async {
     try {
       final interfaces = await NetworkInterface.list(
         includeLoopback: false,
@@ -398,6 +444,12 @@ class DiscoveryService {
     } catch (_) {
       return true;
     }
+  }
+
+  Future<bool> _hasLocalNetwork() async {
+    final override = _hasLocalNetworkOverride;
+    if (override != null) return override();
+    return hasActiveLocalNetwork();
   }
 
   void _safeCloseSocket() {

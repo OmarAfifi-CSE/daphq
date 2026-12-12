@@ -1846,6 +1846,218 @@ void main() {
         }
       },
     );
+
+    test(
+      'acceptReverseTransfer retries transient SocketException when sender binds shortly after dial begins',
+      () async {
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final delayedPort = probe.port;
+        await probe.close();
+
+        final payload = Uint8List.fromList(
+          List<int>.generate(128 * 1024, (i) => (i * 31) & 0xFF),
+        );
+        final srcFile = File(p.join(sendDir.path, 'delayed_reverse.bin'));
+        await srcFile.writeAsBytes(payload);
+
+        final receiver = ReceiverController();
+        final rxUpdates = <TransferModel>[];
+        final acceptFuture = receiver.acceptReverseTransfer(
+          senderIp: '127.0.0.1',
+          port: delayedPort,
+          saveDirectory: receiveDir.path,
+          deviceName: 'WinRxDelayed',
+          useTls: true,
+          expectedSenderFingerprint: txIdentity.certFingerprint,
+          localIdentity: rxIdentity,
+          freeBytesProvider: () async => 1024 * 1024 * 1024,
+          onUpdate: rxUpdates.add,
+          onRequestAuth: (_, _, _, _) async => true,
+          onRequestAuthV2: (_) async => true,
+        );
+
+        // Bind the sender reverse listener 350ms AFTER receiver started dialing.
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        final sender = SenderController();
+        final sendFuture = sender.sendData(
+          paths: [srcFile.path],
+          targetIp: '127.0.0.1',
+          port: delayedPort,
+          targetDeviceName: 'WinRxDelayed',
+          senderDeviceName: 'AndroidTxDelayed',
+          useTls: true,
+          localIdentity: txIdentity,
+          expectedPeerFingerprint: rxIdentity.certFingerprint,
+          parallelStreams: 2,
+          listenForReverseReceiver: true,
+          onUpdate: (_) {},
+        );
+
+        await Future.wait([
+          sendFuture.timeout(const Duration(seconds: 8)),
+          acceptFuture.timeout(const Duration(seconds: 8)),
+        ]);
+
+        expect(
+          rxUpdates.any((u) => u.phase == TransferPhase.failed),
+          isFalse,
+        );
+        expect(rxUpdates.last.phase, TransferPhase.done);
+        final saved = File(p.join(receiveDir.path, 'delayed_reverse.bin'));
+        expect(saved.existsSync(), isTrue);
+        expect(await saved.readAsBytes(), equals(payload));
+      },
+    );
+
+    test(
+      'acceptReverseTransfer pre-header failure does not emit TransferPhase.failed',
+      () async {
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final closedPort = probe.port;
+        await probe.close();
+
+        final receiver = ReceiverController();
+        final rxUpdates = <TransferModel>[];
+        bool doneCalled = false;
+
+        await receiver.acceptReverseTransfer(
+          senderIp: '127.0.0.1',
+          port: closedPort,
+          saveDirectory: receiveDir.path,
+          deviceName: 'WinRxPreHeaderFail',
+          useTls: false,
+          onUpdate: rxUpdates.add,
+          onRequestAuth: (_, _, _, _) async => true,
+          onDone: () => doneCalled = true,
+        );
+
+        expect(
+          rxUpdates.any((u) => u.phase == TransferPhase.failed),
+          isFalse,
+          reason: 'Pre-header direct setup failures must not flash failed UI errors',
+        );
+        expect(doneCalled, isTrue);
+      },
+    );
+
+    test(
+      'reverse-connect FIFO data worker queue completes immediately when worker 2 arrives before worker 0',
+      () async {
+        final payload = Uint8List.fromList(
+          List<int>.generate(600 * 1024, (i) => (i * 13) & 0xFF),
+        );
+        final srcFile = File(p.join(sendDir.path, 'fifo_workers.bin'));
+        await srcFile.writeAsBytes(payload);
+
+        final sender = SenderController();
+        final listening = Completer<int>();
+        final sendUpdates = <TransferModel>[];
+        final sendFuture = sender.sendData(
+          paths: [srcFile.path],
+          targetIp: '127.0.0.1',
+          port: 0,
+          targetDeviceName: 'CustomRx',
+          senderDeviceName: 'AndroidTx',
+          useTls: false,
+          parallelStreams: 4,
+          listenForReverseReceiver: true,
+          onReverseListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: sendUpdates.add,
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        final control = await Socket.connect('127.0.0.1', port);
+        control.setOption(SocketOption.tcpNoDelay, true);
+        final reader = BufferedSocketReader(control);
+        addTearDown(() async {
+          await reader.cancel();
+          control.destroy();
+        });
+
+        control.write('${jsonEncode({'v': 2, 'role': 'reverse_control'})}\n');
+        await control.flush();
+
+        final headerRes = await reader.readJsonHeader(
+          maxHeaderBytes: 64 * 1024,
+          timeout: const Duration(seconds: 5),
+        );
+        expect(headerRes, isNotNull);
+        final meta = headerRes!.header;
+        final sessionId = meta['sessionId'] as String;
+        final dataPort = (meta['dataPort'] as num?)?.toInt() ?? port;
+
+        // Deliberately connect workerIndex 3 FIRST (before READY) so it lands in
+        // _reverseUnclaimedData and gets claimed by acquireWorkerSocket(0), then
+        // send READY and connect workerIndex 2, 1, 0 afterward — previously
+        // deadlocking acquireWorkerSocket(3) for 15 seconds on a Map<int, Completer>.
+        final workerSockets = <Socket>[];
+        final workerReaders = <BufferedSocketReader>[];
+        addTearDown(() async {
+          for (final r in workerReaders) {
+            await r.cancel();
+          }
+          for (final s in workerSockets) {
+            s.destroy();
+          }
+        });
+
+        Future<void> openWorker(int workerIndex) async {
+          final ws = await Socket.connect('127.0.0.1', dataPort);
+          ws.setOption(SocketOption.tcpNoDelay, true);
+          ws.write(
+            '${jsonEncode({'v': 2, 'role': 'data', 'sessionId': sessionId, 'workerIndex': workerIndex})}\n',
+          );
+          await ws.flush();
+          workerSockets.add(ws);
+          workerReaders.add(BufferedSocketReader(ws));
+        }
+
+        await openWorker(3);
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+
+        // Send v2 READY negotiating 4 parallel streams.
+        control.write('${jsonEncode({'s': 'r', 'v': 2, 'streams': 4})}\n');
+        await control.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+
+        for (final workerIndex in [2, 1, 0]) {
+          await openWorker(workerIndex);
+        }
+
+        // Drain incoming framed chunks on all 4 data workers.
+        final received = Uint8List(payload.length);
+        int totalReceived = 0;
+
+        Future<void> drainFramed(BufferedSocketReader r) {
+          return consumeV2WorkerFrames(
+            reader: r,
+            chunkTimeout: const Duration(seconds: 5),
+            isCancelled: () => false,
+            onChunk: (fileIdx, fileOffset, chunk) {
+              if (chunk.isNotEmpty) {
+                received.setRange(fileOffset, fileOffset + chunk.length, chunk);
+                totalReceived += chunk.length;
+              }
+            },
+          );
+        }
+
+        await Future.wait(
+          workerReaders.map(drainFramed),
+        ).timeout(const Duration(seconds: 5));
+
+        control.write('{"s":"d"}\n');
+        await control.flush();
+        await control.close();
+
+        await sendFuture.timeout(const Duration(seconds: 5));
+        expect(totalReceived, payload.length);
+        expect(received, equals(payload));
+        expect(sendUpdates.last.phase, TransferPhase.done);
+      },
+    );
   });
 
   group('bindTransferServer resilient fallback', () {
