@@ -27,6 +27,7 @@ class TrustedDevicesDialog extends StatelessWidget {
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (_) => const TrustedDevicesDialog(isDesktop: false),
     );
   }
@@ -54,7 +55,10 @@ class TrustedDevicesDialog extends StatelessWidget {
                 : const BorderRadius.vertical(top: Radius.circular(24)),
             border: Border.all(color: Colors.white.withAlpha(14)),
           ),
-          child: Column(
+          child: SafeArea(
+            top: false,
+            bottom: !isDesktop,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -235,6 +239,7 @@ class TrustedDevicesDialog extends StatelessWidget {
                 ),
               ),
             ],
+          ),
           ),
         ),
       ),

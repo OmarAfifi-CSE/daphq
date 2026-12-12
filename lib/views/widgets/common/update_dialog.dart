@@ -39,16 +39,36 @@ class UpdateDialog extends StatefulWidget {
 
 class _UpdateDialogState extends State<UpdateDialog> {
   bool _isDownloading = false;
+  bool _isCancelled = false;
   double _downloadProgress = 0.0;
   String _downloadStatus = '';
   String _errorMessage = '';
   http.Client? _activeClient;
+  int _downloadSeq = 0;
+  final Set<String> _activePartialPaths = <String>{};
 
   @override
   void dispose() {
+    _downloadSeq++;
+    _isCancelled = true;
     _activeClient?.close();
     _activeClient = null;
     super.dispose();
+  }
+
+  void _cancelDownload() {
+    _downloadSeq++;
+    _isCancelled = true;
+    _activeClient?.close();
+    _activeClient = null;
+    if (mounted) {
+      setState(() {
+        _isDownloading = false;
+        _downloadProgress = 0.0;
+        _downloadStatus = '';
+        _errorMessage = 'Download cancelled.';
+      });
+    }
   }
 
   Future<void> _launchUpdateUrlFallback() async {
@@ -59,6 +79,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
   }
 
   Future<void> _downloadAndInstall() async {
+    final int seq = ++_downloadSeq;
+    _isCancelled = false;
+    bool isAborted() => _isCancelled || seq != _downloadSeq || !mounted;
+
     setState(() {
       _isDownloading = true;
       _errorMessage = '';
@@ -74,6 +98,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
       final http.StreamedResponse response = await client
           .send(request)
           .timeout(const Duration(seconds: 20));
+      if (isAborted()) {
+        throw Exception('Download cancelled.');
+      }
 
       if (response.statusCode != 200) {
         throw Exception('Download failed with status: ${response.statusCode}');
@@ -89,6 +116,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
       } else {
         tempDir = await getTemporaryDirectory();
       }
+      if (isAborted()) {
+        throw Exception('Download cancelled.');
+      }
 
       final Directory updatesDir = Directory(
         p.join(tempDir.path, 'daphq_updates'),
@@ -97,28 +127,36 @@ class _UpdateDialogState extends State<UpdateDialog> {
         updatesDir.createSync(recursive: true);
       }
 
-      // Clean up previous update downloads in our dedicated directory
-      try {
-        for (final entity in updatesDir.listSync()) {
-          if (entity is File) {
-            entity.deleteSync();
-          }
-        }
-      } catch (_) {}
-
       final rawSegment =
           Uri.tryParse(widget.downloadUrl)?.pathSegments.lastOrNull ??
               widget.downloadUrl.split('/').last;
       final safeName = rawSegment.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
       final String fileName = safeName.isEmpty ? 'daphq_update.bin' : safeName;
       final File targetFile = File(p.join(updatesDir.path, fileName));
-      partialFile = File('${targetFile.path}.partial');
+      partialFile = File('${targetFile.path}.partial.$seq');
+      _activePartialPaths.add(partialFile.path);
+
+      // Clean up stale downloads and orphaned partials from previous runs
+      // while leaving any still-unwinding sibling attempt untouched.
+      try {
+        for (final entity in updatesDir.listSync()) {
+          if (entity is File && !_activePartialPaths.contains(entity.path)) {
+            entity.deleteSync();
+          }
+        }
+      } catch (_) {}
+
       final IOSink sink = partialFile.openWrite();
 
       int downloaded = 0;
       DateTime lastUiUpdate = DateTime.now();
       try {
-        await for (final chunk in response.stream) {
+        await for (final chunk in response.stream.timeout(
+          const Duration(seconds: 30),
+        )) {
+          if (isAborted()) {
+            throw Exception('Download cancelled.');
+          }
           sink.add(chunk);
           downloaded += chunk.length;
           // Plan T-011: throttle UI updates to ~10/s — one setState per chunk
@@ -128,7 +166,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
             continue;
           }
           lastUiUpdate = now;
-          if (mounted) {
+          if (!isAborted()) {
             setState(() {
               if (contentLength != null && contentLength > 0) {
                 _downloadProgress = downloaded / contentLength;
@@ -150,6 +188,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
         await sink.close();
       }
 
+      if (isAborted()) {
+        throw Exception('Download cancelled.');
+      }
+
       // Plan T-011: verify size completeness and, when the release publishes
       // a digest, the SHA-256 of the downloaded file — BEFORE installing it.
       if (contentLength != null &&
@@ -160,7 +202,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
         );
       }
       if (widget.expectedSha256Url.isNotEmpty) {
-        if (mounted) {
+        if (!isAborted()) {
           setState(() {
             _downloadStatus = 'Verifying download...';
           });
@@ -168,6 +210,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
         final digestResponse = await client
             .get(Uri.parse(widget.expectedSha256Url))
             .timeout(const Duration(seconds: 15));
+        if (isAborted()) {
+          throw Exception('Download cancelled.');
+        }
         if (digestResponse.statusCode != 200) {
           throw Exception('Could not fetch the release checksum.');
         }
@@ -181,6 +226,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
           UpdateService.computeFileSha256,
           partialFile.path,
         );
+        if (isAborted()) {
+          throw Exception('Download cancelled.');
+        }
         if (actualDigest != expectedDigest) {
           throw Exception(
             'Integrity check failed. The download was removed — please try again.',
@@ -188,14 +236,25 @@ class _UpdateDialogState extends State<UpdateDialog> {
         }
       }
 
+      if (isAborted()) {
+        throw Exception('Download cancelled.');
+      }
+
+      if (targetFile.existsSync()) {
+        targetFile.deleteSync();
+      }
+      final String renamedPartialPath = partialFile.path;
       partialFile.renameSync(targetFile.path);
+      _activePartialPaths.remove(renamedPartialPath);
       partialFile = null;
 
-      if (mounted) {
+      if (!isAborted()) {
         setState(() {
           _downloadStatus = 'Installing...';
           _downloadProgress = 1.0;
         });
+      } else {
+        return;
       }
 
       if (Platform.isWindows) {
@@ -206,23 +265,27 @@ class _UpdateDialogState extends State<UpdateDialog> {
         if (result.type != ResultType.done) {
           throw Exception(result.message);
         }
-        if (mounted) Navigator.pop(context);
+        if (mounted && seq == _downloadSeq) Navigator.pop(context);
       }
     } catch (e) {
       if (partialFile != null) {
         try {
           if (partialFile.existsSync()) partialFile.deleteSync();
         } catch (_) {}
+        _activePartialPaths.remove(partialFile.path);
       }
-      final String message = e.toString().replaceFirst('Exception: ', '').trim();
-      if (mounted) {
-        setState(() {
-          _isDownloading = false;
-          _errorMessage = message.isEmpty
-              ? 'Failed to download update. Please try again.'
-              : message;
-        });
+      if (!mounted || seq != _downloadSeq) {
+        return;
       }
+      final String message = _isCancelled
+          ? 'Download cancelled.'
+          : e.toString().replaceFirst('Exception: ', '').trim();
+      setState(() {
+        _isDownloading = false;
+        _errorMessage = message.isEmpty
+            ? 'Failed to download update. Please try again.'
+            : message;
+      });
     } finally {
       if (identical(_activeClient, client)) {
         _activeClient = null;
@@ -339,11 +402,37 @@ class _UpdateDialogState extends State<UpdateDialog> {
                       physics: const BouncingScrollPhysics(),
                       child: MarkdownBody(
                         data: widget.whatsNew,
+                        onTapLink: (_, href, _) {
+                          if (href == null || href.isEmpty) return;
+                          final uri = Uri.tryParse(href);
+                          if (uri != null &&
+                              (uri.scheme == 'https' || uri.scheme == 'http')) {
+                            launchUrl(
+                              uri,
+                              mode: LaunchMode.externalApplication,
+                            ).catchError((_) => false);
+                          }
+                        },
                         styleSheet: MarkdownStyleSheet(
                           p: TextStyle(
                             color: AppColors.textSecondary,
                             fontSize: 13.0.rx(widget.isDesktop),
                             height: 1.5,
+                          ),
+                          a: TextStyle(
+                            color: AppColors.primaryLight,
+                            fontSize: 13.0.rx(widget.isDesktop),
+                            decoration: TextDecoration.underline,
+                          ),
+                          em: TextStyle(
+                            color: AppColors.textSecondary,
+                            fontStyle: FontStyle.italic,
+                            fontSize: 13.0.rx(widget.isDesktop),
+                          ),
+                          del: TextStyle(
+                            color: AppColors.textMuted,
+                            decoration: TextDecoration.lineThrough,
+                            fontSize: 13.0.rx(widget.isDesktop),
                           ),
                           listBullet: TextStyle(
                             color: AppColors.primaryLight,
@@ -353,6 +442,38 @@ class _UpdateDialogState extends State<UpdateDialog> {
                             color: AppColors.textPrimary,
                             fontWeight: FontWeight.w700,
                             fontSize: 13.0.rx(widget.isDesktop),
+                          ),
+                          code: TextStyle(
+                            color: AppColors.primaryLight,
+                            backgroundColor: Colors.white.withAlpha(14),
+                            fontFamily: 'monospace',
+                            fontSize: 12.0.rx(widget.isDesktop),
+                          ),
+                          codeblockPadding: const EdgeInsets.all(10),
+                          codeblockDecoration: BoxDecoration(
+                            color: Colors.black.withAlpha(70),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: Colors.white.withAlpha(12),
+                            ),
+                          ),
+                          blockquote: TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 13.0.rx(widget.isDesktop),
+                            fontStyle: FontStyle.italic,
+                          ),
+                          blockquotePadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          blockquoteDecoration: BoxDecoration(
+                            color: AppColors.primary.withAlpha(12),
+                            border: const Border(
+                              left: BorderSide(
+                                color: AppColors.primaryLight,
+                                width: 3,
+                              ),
+                            ),
                           ),
                           h1: TextStyle(
                             color: AppColors.textPrimary,
@@ -368,6 +489,44 @@ class _UpdateDialogState extends State<UpdateDialog> {
                             color: AppColors.textPrimary,
                             fontWeight: FontWeight.bold,
                             fontSize: 14.0.rx(widget.isDesktop),
+                          ),
+                          h4: TextStyle(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13.5.rx(widget.isDesktop),
+                          ),
+                          h5: TextStyle(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13.0.rx(widget.isDesktop),
+                          ),
+                          h6: TextStyle(
+                            color: AppColors.textSecondary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 12.5.rx(widget.isDesktop),
+                          ),
+                          tableHead: TextStyle(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 12.5.rx(widget.isDesktop),
+                          ),
+                          tableBody: TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 12.5.rx(widget.isDesktop),
+                          ),
+                          tableBorder: TableBorder.all(
+                            color: Colors.white.withAlpha(20),
+                          ),
+                          checkbox: const TextStyle(
+                            color: AppColors.primaryLight,
+                          ),
+                          horizontalRuleDecoration: BoxDecoration(
+                            border: Border(
+                              top: BorderSide(
+                                color: Colors.white.withAlpha(20),
+                                width: 1,
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -414,13 +573,18 @@ class _UpdateDialogState extends State<UpdateDialog> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              _downloadStatus,
-                              style: TextStyle(
-                                color: AppColors.textSecondary,
-                                fontSize: 12.rx(widget.isDesktop),
+                            Expanded(
+                              child: Text(
+                                _downloadStatus,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: AppColors.textSecondary,
+                                  fontSize: 12.rx(widget.isDesktop),
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 8),
                             Text(
                               '${(_downloadProgress * 100).toStringAsFixed(0)}%',
                               style: TextStyle(
@@ -442,6 +606,21 @@ class _UpdateDialogState extends State<UpdateDialog> {
                             backgroundColor: AppColors.primary.withAlpha(20),
                             valueColor: const AlwaysStoppedAnimation<Color>(
                               AppColors.primary,
+                            ),
+                          ),
+                        ),
+                        SizedBox(height: 10.rh(widget.isDesktop)),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            onPressed: _cancelDownload,
+                            child: Text(
+                              'Cancel',
+                              style: TextStyle(
+                                color: AppColors.textMuted,
+                                fontSize: 13.rx(widget.isDesktop),
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                         ),

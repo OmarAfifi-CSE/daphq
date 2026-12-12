@@ -109,6 +109,7 @@ class _DiscoveryStatusBannerState extends State<DiscoveryStatusBanner> {
             showDialog(
               context: context,
               builder: (context) => AlertDialog(
+                scrollable: true,
                 backgroundColor: AppColors.dialogBackground,
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                 title: const Text(

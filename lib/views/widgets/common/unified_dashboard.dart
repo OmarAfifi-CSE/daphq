@@ -122,11 +122,14 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
     return BlocBuilder<TransferCubit, TransferState>(
       buildWhen: (previous, current) =>
           previous.isReceiving != current.isReceiving ||
+          previous.isReceivingActive != current.isReceivingActive ||
           previous.deviceName != current.deviceName ||
           previous.isLocatingFolder != current.isLocatingFolder ||
           previous.isTransferring != current.isTransferring ||
           previous.receiveFolder != current.receiveFolder ||
           previous.selectedPaths != current.selectedPaths ||
+          previous.discoveredDevices.isEmpty !=
+              current.discoveredDevices.isEmpty ||
           previous.localRadioCapabilities != current.localRadioCapabilities ||
           previous.trustedDevices != current.trustedDevices ||
           previous.isDirectLinkConnecting != current.isDirectLinkConnecting ||
@@ -230,39 +233,68 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
                     SizedBox(height: 10.rh(isDesktop, desktopScale: scale)),
                     Divider(color: Colors.white.withAlpha(10), height: 1),
                     SizedBox(height: 10.rh(isDesktop, desktopScale: scale)),
-                    GestureDetector(
-                      onTap: (state.isTransferring || _isPickingFolder)
-                          ? null
-                          : () {
-                              setState(() {
-                                _isPickingFolder = true;
-                              });
-                              WidgetsBinding.instance.addPostFrameCallback((
-                                _,
-                              ) async {
-                                try {
-                                  final Uri? uri =
-                                      await FilePicker.pickDirectory();
-                                  final String? path =
-                                      resolvePickedDirectoryPath(uri);
-                                  if (path != null && mounted) {
-                                    cubit.setReceiveFolder(path);
+                    MouseRegion(
+                      cursor:
+                          (state.isTransferring ||
+                              state.isReceivingActive ||
+                              state.isLocatingFolder ||
+                              _isPickingFolder)
+                          ? SystemMouseCursors.basic
+                          : SystemMouseCursors.click,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap:
+                            (state.isTransferring ||
+                                state.isReceivingActive ||
+                                state.isLocatingFolder ||
+                                _isPickingFolder)
+                            ? null
+                            : () {
+                                setState(() {
+                                  _isPickingFolder = true;
+                                });
+                                WidgetsBinding.instance.addPostFrameCallback((
+                                  _,
+                                ) async {
+                                  try {
+                                    final Uri? uri =
+                                        await FilePicker.pickDirectory();
+                                    if (uri != null && mounted) {
+                                      final String? path =
+                                          resolvePickedDirectoryPath(uri);
+                                      if (path == null ||
+                                          !Directory(path).existsSync()) {
+                                        CustomSnackBar.show(
+                                          this.context,
+                                          message:
+                                              "This folder can't be used as a download folder. Please pick a local folder on device storage.",
+                                        );
+                                      } else {
+                                        cubit.setReceiveFolder(path);
+                                      }
+                                    }
+                                  } catch (e) {
+                                    if (mounted) {
+                                      CustomSnackBar.show(
+                                        this.context,
+                                        message: "Could not select folder: $e",
+                                      );
+                                    }
+                                  } finally {
+                                    if (Platform.isWindows ||
+                                        Platform.isMacOS ||
+                                        Platform.isLinux) {
+                                      await DesktopWindowHelper.focus();
+                                    }
+                                    if (mounted) {
+                                      setState(() {
+                                        _isPickingFolder = false;
+                                      });
+                                    }
                                   }
-                                } finally {
-                                  if (Platform.isWindows ||
-                                      Platform.isMacOS ||
-                                      Platform.isLinux) {
-                                    await DesktopWindowHelper.focus();
-                                  }
-                                  if (mounted) {
-                                    setState(() {
-                                      _isPickingFolder = false;
-                                    });
-                                  }
-                                }
-                              });
-                            },
-                      child: Row(
+                                });
+                              },
+                        child: Row(
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           SizedBox(
@@ -333,6 +365,7 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
                           ),
                         ],
                       ),
+                    ),
                     ),
                   ],
                 ),
@@ -439,6 +472,18 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
                   isDesktop: isDesktop,
                 ),
               ),
+              if (state.discoveredDevices.isEmpty) ...[
+                SizedBox(height: 8.rh(isDesktop, desktopScale: scale)),
+                Text(
+                  "Open Daphq on another device nearby",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: AppColors.textMuted.withAlpha(180),
+                    fontSize: 11.rx(isDesktop, desktopScale: scale),
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
             ],
           );
       },
@@ -679,7 +724,7 @@ class _ScanStatusBarState extends State<_ScanStatusBar>
                 child: Text(
                   widget.isReceiving
                       ? "SCANNING FOR PEERS"
-                      : "RADAR OFFLINE",
+                      : "RECEIVING PAUSED • SCANNING",
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(

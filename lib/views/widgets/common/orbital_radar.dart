@@ -41,7 +41,19 @@ class _OrbitalRadarState extends State<OrbitalRadar>
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 2000),
-    )..repeat(reverse: true);
+    );
+    _syncPulseController(context.read<TransferCubit>().state.isReceiving);
+  }
+
+  void _syncPulseController(bool isReceiving) {
+    if (isReceiving) {
+      if (!_pulseController.isAnimating) {
+        _pulseController.repeat(reverse: true);
+      }
+    } else if (_pulseController.isAnimating || _pulseController.value != 0.0) {
+      _pulseController.stop();
+      _pulseController.value = 0.0;
+    }
   }
 
   @override
@@ -102,13 +114,17 @@ class _OrbitalRadarState extends State<OrbitalRadar>
       );
     }
 
-    return BlocBuilder<TransferCubit, TransferState>(
-      buildWhen: (previous, current) =>
-          previous.isReceiving != current.isReceiving ||
-          !_sameDevices(previous.discoveredDevices, current.discoveredDevices) ||
-          !_samePeers(previous.unifiedPeers, current.unifiedPeers),
-      builder: (context, state) {
-        final devices = state.discoveredDevices;
+    return BlocListener<TransferCubit, TransferState>(
+      listenWhen: (previous, current) =>
+          previous.isReceiving != current.isReceiving,
+      listener: (context, state) => _syncPulseController(state.isReceiving),
+      child: BlocBuilder<TransferCubit, TransferState>(
+        buildWhen: (previous, current) =>
+            previous.isReceiving != current.isReceiving ||
+            !_sameDevices(previous.discoveredDevices, current.discoveredDevices) ||
+            !_samePeers(previous.unifiedPeers, current.unifiedPeers),
+        builder: (context, state) {
+          final devices = state.discoveredDevices;
 
         return Center(
           child: Container(
@@ -409,7 +425,7 @@ class _OrbitalRadarState extends State<OrbitalRadar>
                                   // Label Text
                                   Expanded(
                                     child: OverflowBox(
-                                      maxWidth: 180.0.rx(
+                                      maxWidth: 112.0.rx(
                                         isDesktop,
                                         desktopScale: scale,
                                       ),
@@ -419,7 +435,7 @@ class _OrbitalRadarState extends State<OrbitalRadar>
                                         textAlign: TextAlign.center,
                                         maxLines: 1,
                                         softWrap: false,
-                                        overflow: TextOverflow.visible,
+                                        overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           color: AppColors.textSecondary,
                                           fontSize: 10.rx(
@@ -449,75 +465,85 @@ class _OrbitalRadarState extends State<OrbitalRadar>
 
                 // 5. Central Node — glowing premium core
                 RepaintBoundary(
-                  child: GestureDetector(
-                    onTap: () {
-                      if (state.isReceiving) {
-                        cubit.stopReceiver();
-                      } else {
-                        if (state.receiveFolder == null) {
-                          CustomSnackBar.show(
-                            context,
-                            message: AppConstants.selectFolderFirst,
-                          );
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      onTap: () {
+                        final current = cubit.state;
+                        if (current.isLocatingFolder ||
+                            current.isTransferring ||
+                            current.isReceivingActive) {
                           return;
                         }
-                        cubit.startReceiver();
-                      }
-                    },
-                    child: AnimatedBuilder(
-                      animation: _pulseController,
-                      builder: (context, child) {
-                        final glowIntensity = state.isReceiving
-                            ? 60 + (_pulseController.value * 30).toInt()
-                            : 10;
-                        return AnimatedContainer(
-                          duration: const Duration(milliseconds: 300),
-                          width: (radarSize * 0.28).rx(isDesktop),
-                          height: (radarSize * 0.28).rx(isDesktop),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            gradient: LinearGradient(
-                              colors: state.isReceiving
-                                  ? [
-                                      AppColors.primary.withAlpha(20),
-                                      AppColors.primary.withAlpha(8),
-                                    ]
-                                  : [
-                                      Colors.white.withAlpha(8),
-                                      Colors.white.withAlpha(3),
-                                    ],
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: state.isReceiving
-                                    ? AppColors.primary.withAlpha(glowIntensity)
-                                    : AppColors.primary.withAlpha(10),
-                                blurRadius: state.isReceiving ? 30 : 10,
-                                spreadRadius: state.isReceiving ? 3 : 0,
-                              ),
-                            ],
-                            border: Border.all(
-                              color: state.isReceiving
-                                  ? AppColors.primary.withAlpha(180)
-                                  : Colors.white.withAlpha(20),
-                              width: 1.5,
-                            ),
-                          ),
-                          child: child,
-                        );
+                        if (current.isReceiving) {
+                          cubit.stopReceiver();
+                        } else {
+                          if (current.receiveFolder == null) {
+                            CustomSnackBar.show(
+                              context,
+                              message: AppConstants.selectFolderFirst,
+                            );
+                            return;
+                          }
+                          cubit.startReceiver();
+                        }
                       },
-                      child: Center(
-                        child: SleekDeviceIcon(
-                          isLaptop:
-                              Platform.isWindows ||
-                              Platform.isMacOS ||
-                              Platform.isLinux,
-                          color: state.isReceiving
-                              ? AppColors.primary
-                              : AppColors.textMuted,
-                          size: (radarSize * 0.1).rx(isDesktop),
+                      child: AnimatedBuilder(
+                        animation: _pulseController,
+                        builder: (context, child) {
+                          final glowIntensity = state.isReceiving
+                              ? 60 + (_pulseController.value * 30).toInt()
+                              : 10;
+                          return Container(
+                            width: (radarSize * 0.28).rx(isDesktop),
+                            height: (radarSize * 0.28).rx(isDesktop),
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: LinearGradient(
+                                colors: state.isReceiving
+                                    ? [
+                                        AppColors.primary.withAlpha(20),
+                                        AppColors.primary.withAlpha(8),
+                                      ]
+                                    : [
+                                        Colors.white.withAlpha(8),
+                                        Colors.white.withAlpha(3),
+                                      ],
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: state.isReceiving
+                                      ? AppColors.primary.withAlpha(
+                                          glowIntensity,
+                                        )
+                                      : AppColors.primary.withAlpha(10),
+                                  blurRadius: state.isReceiving ? 30 : 10,
+                                  spreadRadius: state.isReceiving ? 3 : 0,
+                                ),
+                              ],
+                              border: Border.all(
+                                color: state.isReceiving
+                                    ? AppColors.primary.withAlpha(180)
+                                    : Colors.white.withAlpha(20),
+                                width: 1.5,
+                              ),
+                            ),
+                            child: child,
+                          );
+                        },
+                        child: Center(
+                          child: SleekDeviceIcon(
+                            isLaptop:
+                                Platform.isWindows ||
+                                Platform.isMacOS ||
+                                Platform.isLinux,
+                            color: state.isReceiving
+                                ? AppColors.primary
+                                : AppColors.textMuted,
+                            size: (radarSize * 0.1).rx(isDesktop),
+                          ),
                         ),
                       ),
                     ),
@@ -527,7 +553,8 @@ class _OrbitalRadarState extends State<OrbitalRadar>
             ),
           ),
         );
-      },
+        },
+      ),
     );
   }
 

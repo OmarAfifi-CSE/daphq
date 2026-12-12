@@ -31,6 +31,7 @@ class HistoryDialog extends StatefulWidget {
         context: context,
         backgroundColor: Colors.transparent,
         isScrollControlled: true,
+        useSafeArea: true,
         builder: (context) => const HistoryDialog(isDesktop: false),
       );
     }
@@ -212,20 +213,23 @@ class _HistoryDialogState extends State<HistoryDialog> {
             top: BorderSide(color: Colors.white.withAlpha(12), width: 1.5),
           ),
         ),
-        child: Column(
-          children: [
-            const SizedBox(height: 10),
-            // Bottom sheet drag handle
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: AppColors.textMuted.withAlpha(60),
-                borderRadius: BorderRadius.circular(2),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              const SizedBox(height: 10),
+              // Bottom sheet drag handle
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppColors.textMuted.withAlpha(60),
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-            ),
-            Expanded(child: _buildMainContent()),
-          ],
+              Expanded(child: _buildMainContent()),
+            ],
+          ),
         ),
       );
     }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -17,6 +18,7 @@ import 'package:daphq/models/transfer_model.dart';
 import 'package:daphq/security/trusted_devices_service.dart';
 import 'package:daphq/services/history_service.dart';
 import 'package:daphq/views/widgets/common/animated_background.dart';
+import 'package:daphq/views/widgets/common/animated_press_button.dart';
 import 'package:daphq/views/widgets/common/custom_snackbar.dart';
 import 'package:daphq/views/widgets/common/daphq_card.dart';
 import 'package:daphq/views/widgets/common/history_dialog.dart';
@@ -25,13 +27,19 @@ import 'package:daphq/views/widgets/common/orbital_radar.dart';
 import 'package:daphq/views/widgets/common/transfer_progress_view.dart';
 import 'package:daphq/views/widgets/common/trusted_devices_dialog.dart';
 import 'package:daphq/views/widgets/common/unified_dashboard.dart';
+import 'package:daphq/views/widgets/common/update_dialog.dart';
+import 'package:daphq/views/widgets/discovery_status_banner.dart';
 import 'package:daphq/views/widgets/receiver/auth_dialog.dart';
 import 'package:daphq/views/widgets/sender/device_transfer_menu.dart';
+import 'package:daphq/services/discovery_service.dart';
 
 class _FakeTransferCubit extends Cubit<TransferState> implements TransferCubit {
   bool dismissed = false;
   bool cancelledSending = false;
   bool cancelledReceiving = false;
+  bool startedReceiver = false;
+  bool retriedLastSend = false;
+  int sendToPeerCalls = 0;
   int refreshCapabilitiesCalls = 0;
   final List<String> revokedPeerIds = [];
   bool? lastAuthAccept;
@@ -54,6 +62,21 @@ class _FakeTransferCubit extends Cubit<TransferState> implements TransferCubit {
   @override
   void cancelReceiving({String? reason}) {
     cancelledReceiving = true;
+  }
+
+  @override
+  Future<void> startReceiver() async {
+    startedReceiver = true;
+  }
+
+  @override
+  Future<void> retryLastSend() async {
+    retriedLastSend = true;
+  }
+
+  @override
+  Future<void> sendToPeer(UnifiedPeer peer, {List<String>? paths}) async {
+    sendToPeerCalls++;
   }
 
   @override
@@ -81,6 +104,19 @@ class _FakeTransferCubit extends Cubit<TransferState> implements TransferCubit {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _StubDiscoveryService extends DiscoveryService {
+  @override
+  final ServiceStatus status;
+  @override
+  final Stream<ServiceStatus> statusStream;
+
+  _StubDiscoveryService({
+    required this.status,
+    required Stream<ServiceStatus> stream,
+  }) : statusStream = stream,
+       super(enableConnectivityListener: false);
 }
 
 Widget _wrapWithApp({
@@ -1359,6 +1395,66 @@ void main() {
         ),
         '/storage/emulated/0/Download/Export',
       );
+      // Regression: do not double-decode '%' or '%20' in folder names.
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/primary%3ADownload%2F100%25%20Done',
+          ),
+        ),
+        '/storage/emulated/0/Download/100% Done',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/primary%3Atest%2520dir',
+          ),
+        ),
+        '/storage/emulated/0/test%20dir',
+      );
+      // Regression: accept NTFS 16-hex and ext4/F2FS RFC 4122 volume UUIDs,
+      // and reject traversal segments in Downloads raw: URIs.
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/01D8A3F4B2C1E5F6%3ABackups',
+          ),
+        ),
+        '/storage/01D8A3F4B2C1E5F6/Backups',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/550e8400-e29b-41d4-a716-446655440000%3AMedia',
+          ),
+        ),
+        '/storage/550e8400-e29b-41d4-a716-446655440000/Media',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.providers.downloads.documents/tree/raw%3A%2Fstorage%2Femulated%2F0%2FDownload%2F..%2F..%2Fetc',
+          ),
+        ),
+        isNull,
+      );
+      // Regression: reject unsupported virtual downloads IDs and cloud SAF authorities.
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.providers.downloads.documents/tree/msd%3A1000000033',
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.google.android.apps.docs.storage/tree/opaque-cloud-folder',
+          ),
+        ),
+        isNull,
+      );
     });
 
     test('DesktopWindowHelper degrades safely in headless test environments', () async {
@@ -1367,5 +1463,355 @@ void main() {
       // Should never throw when nativeapi DLL/window handle is unavailable.
       expect(true, isTrue);
     });
+  });
+
+  group('Refutation Gate UI & Click-Path Regressions', () {
+    testWidgets(
+      'OrbitalRadar central node reads live receiveFolder instead of stale closure',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 690));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            isReceiving: false,
+            isLocatingFolder: false,
+            receiveFolder: null,
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: const Center(child: OrbitalRadar(isDesktop: false, size: 260)),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Update receiveFolder while isReceiving stays false (outside buildWhen).
+        cubit.pushState(cubit.state.copyWith(receiveFolder: '/storage/emulated/0/Download/Daphq'));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        await tester.tap(find.byType(SleekDeviceIcon).first);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(cubit.startedReceiver, isTrue);
+      },
+    );
+
+    testWidgets(
+      'DeviceTransferMenu detects 1-peer offline, disables offline/unreachable Send, keeps CustomScrollView persistent, and auto-dismisses',
+      (tester) async {
+        final peer = UnifiedPeer(
+          peerId: 'peer-menu-1',
+          name: 'Pixel 9',
+          platform: PeerPlatform.android,
+          lanIp: '192.168.1.40',
+          caps: const PeerCapabilities(
+            tlsSupported: true,
+            direct5gHostCapable: true,
+            directClientCapable: true,
+            multiStreamSupported: true,
+            platform: PeerPlatform.android,
+          ),
+          lastSeenLan: DateTime.now(),
+        );
+
+        // Start with ONLY 1 peer (the most common 2-device setup) so removing it
+        // transitions unifiedPeers [peer] -> [] and must genuinely show offline.
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            selectedPaths: const ['/tmp/demo.jpg'],
+            unifiedPeers: [peer],
+            localRadioCapabilities: const LocalRadioCapabilities(
+              hasWifi: true,
+              hasBle: false,
+              canHostDirect5g: true,
+              localPlatform: PeerPlatform.android,
+            ),
+          ),
+        );
+        addTearDown(cubit.close);
+
+        // Tight landscape height (720x420) @ 1.5x text scale must not overflow.
+        await tester.binding.setSurfaceSize(const Size(720, 420));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(720, 420),
+              textScaler: TextScaler.linear(1.5),
+            ),
+            child: _wrapWithApp(
+              cubit: cubit,
+              designSize: const Size(720, 420),
+              child: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () => DeviceTransferMenu.show(
+                    ctx,
+                    '192.168.1.40',
+                    'Pixel 9',
+                    false,
+                    peer: peer,
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Send to Pixel 9'), findsOneWidget);
+        expect(find.byType(CustomScrollView), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // 1. Unreachable peer (BLE-only while local BLE is off) disables Send.
+        final unreachablePeer = UnifiedPeer(
+          peerId: 'peer-menu-1',
+          name: 'Pixel 9',
+          platform: PeerPlatform.android,
+          bleAddress: 'AA:BB:CC:DD:EE:09',
+          lastSeenBle: DateTime.now(),
+        );
+        cubit.pushState(cubit.state.copyWith(unifiedPeers: [unreachablePeer]));
+        await tester.pump(const Duration(milliseconds: 100));
+        final unreachableBtn = tester.widget<AnimatedPressButton>(
+          find.ancestor(
+            of: find.text('Unavailable'),
+            matching: find.byType(AnimatedPressButton),
+          ),
+        );
+        expect(unreachableBtn.onPressed, isNull);
+        expect(find.text('Unavailable'), findsOneWidget);
+        await tester.tap(find.text('Unavailable'));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(cubit.sendToPeerCalls, 0);
+
+        // 2. Removing the ONLY peer ([peer] -> []) marks it offline & disables Send.
+        cubit.pushState(cubit.state.copyWith(unifiedPeers: const []));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Device offline'), findsOneWidget);
+        expect(find.text('Device Offline'), findsOneWidget);
+        final offlineBtn = tester.widget<AnimatedPressButton>(
+          find.ancestor(
+            of: find.text('Device Offline'),
+            matching: find.byType(AnimatedPressButton),
+          ),
+        );
+        expect(offlineBtn.onPressed, isNull);
+        await tester.tap(find.text('Device Offline'));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(cubit.sendToPeerCalls, 0);
+
+        // 3. Incoming transfer starting auto-dismisses the bottom sheet cleanly.
+        cubit.pushState(
+          cubit.state.copyWith(isReceivingActive: true, showProgressView: true),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Send to Pixel 9'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'InfoDialog and UpdateDialog render cleanly inside real showDialog on tight viewports at 1.5x textScale',
+      (tester) async {
+        final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
+        addTearDown(cubit.close);
+
+        for (final size in const [Size(320, 540), Size(720, 420)]) {
+          await tester.binding.setSurfaceSize(size);
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(
+                size: size,
+                textScaler: const TextScaler.linear(1.5),
+              ),
+              child: _wrapWithApp(
+                cubit: cubit,
+                designSize: size,
+                child: Builder(
+                  builder: (ctx) => Column(
+                    children: [
+                      ElevatedButton(
+                        onPressed: () => InfoDialog.show(ctx),
+                        child: const Text('Info'),
+                      ),
+                      ElevatedButton(
+                        onPressed: () => showDialog(
+                          context: ctx,
+                          builder: (_) => const UpdateDialog(
+                            newVersion: '3.1.0',
+                            whatsNew:
+                                '# Highlights\n- `Direct 5GHz` speed\n> Quoted note\n```\ncode block\n```',
+                            downloadUrl: 'https://daphq.omar-afifi.com/app.apk',
+                            isDesktop: false,
+                          ),
+                        ),
+                        child: const Text('Update'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          await tester.tap(find.text('Info'));
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'InfoDialog overflowed at $size @ 1.5x',
+          );
+          await tester.tap(find.text('Got it'));
+          await tester.pump(const Duration(milliseconds: 200));
+
+          await tester.tap(find.text('Update'));
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'UpdateDialog overflowed at $size @ 1.5x',
+          );
+          await tester.ensureVisible(find.text('Later'));
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.tap(find.text('Later'));
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+        await tester.binding.setSurfaceSize(null);
+      },
+    );
+
+    testWidgets(
+      'TransferProgressView shows 1-tap Retry, suppresses slow-speed tip on Direct Hotspot, and shows it on slow Wi-Fi LAN',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 690));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            showProgressView: true,
+            isTransferring: false,
+            isLastTransferIncoming: false,
+            canRetryLastSend: true,
+            model: TransferModel(
+              status: 'Connection lost',
+              fileName: 'clip.mp4',
+              totalSize: 10.0,
+              transferred: 2.0,
+              progress: 0.2,
+              phase: TransferPhase.failed,
+            ),
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: const TransferProgressView(isDesktop: false),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(find.text('Retry'), findsOneWidget);
+        expect(find.text('Dismiss'), findsOneWidget);
+        await tester.tap(find.text('Retry'));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(cubit.retriedLastSend, isTrue);
+
+        // 8 slow frames on 'Direct Hotspot' must suppress the slow-speed banner.
+        for (int i = 1; i <= 8; i++) {
+          cubit.pushState(
+            cubit.state.copyWith(
+              isTransferring: true,
+              canRetryLastSend: false,
+              model: TransferModel(
+                status: 'Sending files...',
+                fileName: 'clip.mp4',
+                totalSize: 10.0,
+                transferred: 0.1 * i,
+                progress: 0.01 * i,
+                speed: 0.5 + (i * 0.01),
+                routeLabel: 'Direct Hotspot',
+                phase: TransferPhase.sending,
+              ),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(
+          find.text('Slow speed? Get 10x faster speed now!'),
+          findsNothing,
+        );
+
+        // 7 slow frames on 'Wi-Fi Network' MUST surface the slow-speed banner.
+        for (int i = 1; i <= 7; i++) {
+          cubit.pushState(
+            cubit.state.copyWith(
+              isTransferring: true,
+              model: TransferModel(
+                status: 'Sending files...',
+                fileName: 'clip.mp4',
+                totalSize: 10.0,
+                transferred: 1.0 + 0.1 * i,
+                progress: 0.1 + 0.01 * i,
+                speed: 0.4 + (i * 0.01),
+                routeLabel: 'Wi-Fi Network',
+                phase: TransferPhase.sending,
+              ),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(
+          find.text('Slow speed? Get 10x faster speed now!'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'DiscoveryStatusBanner failed troubleshooting AlertDialog is scrollable without overflow at 320x540 @ 1.5x',
+      (tester) async {
+        const tightSize = Size(320, 540);
+        await tester.binding.setSurfaceSize(tightSize);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
+        addTearDown(cubit.close);
+        final statusController = StreamController<ServiceStatus>.broadcast();
+        addTearDown(statusController.close);
+        final discovery = _StubDiscoveryService(
+          status: ServiceStatus.failed,
+          stream: statusController.stream,
+        );
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: tightSize,
+              textScaler: TextScaler.linear(1.5),
+            ),
+            child: _wrapWithApp(
+              cubit: cubit,
+              designSize: tightSize,
+              child: DiscoveryStatusBanner(discoveryService: discovery),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        await tester.tap(find.text('How to fix this?'));
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(tester.takeException(), isNull);
+        final dialog = tester.widget<AlertDialog>(find.byType(AlertDialog));
+        expect(dialog.scrollable, isTrue);
+      },
+    );
   });
 }

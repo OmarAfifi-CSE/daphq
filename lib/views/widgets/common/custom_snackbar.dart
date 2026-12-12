@@ -16,10 +16,21 @@ class CustomSnackBar {
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
     if (overlay == null) return;
 
-    // If the same message is already actively mounted, don't trigger a full re-show
+    final current = _dataNotifier.value;
+    // If the same message is already actively mounted with the same style/action,
+    // refresh its auto-dismiss timer without flashing a full hide/show cycle.
     if (_entry != null &&
         _entry!.mounted &&
-        _dataNotifier.value?.message == message) {
+        current != null &&
+        current.message == message &&
+        current.backgroundColor == backgroundColor &&
+        current.action?.label == action?.label) {
+      _dataNotifier.value = SnackBarData(
+        message: message,
+        backgroundColor: backgroundColor,
+        duration: duration,
+        action: action,
+      );
       return;
     }
 
@@ -31,19 +42,22 @@ class CustomSnackBar {
     );
 
     if (_entry == null || !_entry!.mounted) {
-      _entry = OverlayEntry(
+      late final OverlayEntry createdEntry;
+      createdEntry = OverlayEntry(
         builder: (context) => _GlobalSnackBarWidget(
           notifier: _dataNotifier,
           onDismiss: () {
-            final entry = _entry;
-            _entry = null;
-            if (entry != null && entry.mounted) {
-              entry.remove();
+            if (identical(_entry, createdEntry)) {
+              _entry = null;
+            }
+            if (createdEntry.mounted) {
+              createdEntry.remove();
             }
           },
         ),
       );
-      overlay.insert(_entry!);
+      _entry = createdEntry;
+      overlay.insert(createdEntry);
     }
   }
 
@@ -181,59 +195,64 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
       },
       child: _currentData == null
           ? const SizedBox.shrink()
-          : Material(
-              color: Colors.transparent,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 12,
-                ),
-                decoration: BoxDecoration(
-                  color: _currentData!.backgroundColor,
-                  borderRadius: BorderRadius.circular(16),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.3),
-                      blurRadius: 15,
-                      offset: const Offset(0, 8),
+          : Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
                     ),
-                  ],
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.1),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        _currentData!.message,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          decoration: TextDecoration.none,
+                    decoration: BoxDecoration(
+                      color: _currentData!.backgroundColor,
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.3),
+                          blurRadius: 15,
+                          offset: const Offset(0, 8),
                         ),
+                      ],
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.1),
                       ),
                     ),
-                    if (_currentData!.action != null) ...[
-                      const SizedBox(width: 4),
-                      TextButton(
-                        style: TextButton.styleFrom(padding: EdgeInsets.zero),
-                        onPressed: () {
-                          _currentData!.action!.onPressed();
-                          widget.notifier.value = null;
-                        },
-                        child: Text(
-                          _currentData!.action!.label,
-                          style: TextStyle(
-                            color:
-                                _currentData!.action!.textColor ??
-                                Colors.blueAccent,
-                            fontWeight: FontWeight.bold,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _currentData!.message,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              decoration: TextDecoration.none,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
-                  ],
+                        if (_currentData!.action != null) ...[
+                          const SizedBox(width: 4),
+                          TextButton(
+                            style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                            onPressed: () {
+                              _currentData!.action!.onPressed();
+                              widget.notifier.value = null;
+                            },
+                            child: Text(
+                              _currentData!.action!.label,
+                              style: TextStyle(
+                                color:
+                                    _currentData!.action!.textColor ??
+                                    Colors.blueAccent,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),

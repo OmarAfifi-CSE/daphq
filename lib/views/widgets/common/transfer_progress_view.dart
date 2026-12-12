@@ -26,7 +26,8 @@ class _TransferProgressViewState extends State<TransferProgressView> {
   bool _isDirect5gRoute(String? routeLabel) {
     if (routeLabel == null) return false;
     final lower = routeLabel.toLowerCase();
-    return lower.contains('direct 5ghz') && !lower.contains('fallback');
+    return (lower.contains('direct 5ghz') || lower.contains('direct hotspot')) &&
+        !lower.contains('fallback');
   }
 
   bool _isDirectRoute(String? routeLabel) {
@@ -181,6 +182,7 @@ class _TransferProgressViewState extends State<TransferProgressView> {
               previous.directLinkStatus != current.directLinkStatus ||
               previous.isLastTransferIncoming !=
                   current.isLastTransferIncoming ||
+              previous.canRetryLastSend != current.canRetryLastSend ||
               previous.showProgressView != current.showProgressView;
         },
         builder: (context, state) {
@@ -324,20 +326,24 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                         final label = model.analyzeCount! == 0
                             ? "..."
                             : "${_formatCount(model.analyzeCount!)} files";
-                        return Text(
-                          label,
-                          style: TextStyle(
-                            color: AppColors.textPrimary.withAlpha(
-                              (180 + (75 * value)).toInt(),
-                            ),
-                            fontSize: 38.0.rx(isDesktop, desktopScale: scale),
-                            fontWeight: FontWeight.bold,
-                            shadows: [
-                              Shadow(
-                                color: AppColors.primary.withAlpha(120),
-                                blurRadius: 20,
+                        return FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            style: TextStyle(
+                              color: AppColors.textPrimary.withAlpha(
+                                (180 + (75 * value)).toInt(),
                               ),
-                            ],
+                              fontSize: 38.0.rx(isDesktop, desktopScale: scale),
+                              fontWeight: FontWeight.bold,
+                              shadows: [
+                                Shadow(
+                                  color: AppColors.primary.withAlpha(120),
+                                  blurRadius: 20,
+                                ),
+                              ],
+                            ),
                           ),
                         );
                       },
@@ -636,6 +642,49 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                                         ),
                                       ),
                                     ],
+                                    if (isFailed &&
+                                        !state.isLastTransferIncoming &&
+                                        state.canRetryLastSend) ...[
+                                      Expanded(
+                                        child: AnimatedPressButton(
+                                          isDesktop: isDesktop,
+                                          onPressed: () => context
+                                              .read<TransferCubit>()
+                                              .retryLastSend(),
+                                          gradientColors: const [
+                                            AppColors.primary,
+                                            AppColors.primaryLight,
+                                          ],
+                                          child: _buildButtonLabel(
+                                            icon: Icons.refresh_rounded,
+                                            iconColor: Colors.white,
+                                            label: "Retry",
+                                            labelStyle: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13.0.rx(
+                                                isDesktop,
+                                                desktopScale: scale,
+                                              ),
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                            iconSize: 18.0.rx(
+                                              isDesktop,
+                                              desktopScale: scale,
+                                            ),
+                                            spacing: 6.rw(
+                                              isDesktop,
+                                              desktopScale: scale,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      SizedBox(
+                                        width: 10.rw(
+                                          isDesktop,
+                                          desktopScale: scale,
+                                        ),
+                                      ),
+                                    ],
                                     Expanded(
                                       child: AnimatedPressButton(
                                         isDesktop: isDesktop,
@@ -698,6 +747,47 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                                           icon: Icons.folder_open_rounded,
                                           iconColor: Colors.white,
                                           label: "Open Folder",
+                                          labelStyle: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13.0.rx(
+                                              isDesktop,
+                                              desktopScale: scale,
+                                            ),
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                          iconSize: 18.0.rx(
+                                            isDesktop,
+                                            desktopScale: scale,
+                                          ),
+                                          spacing: 6.rw(
+                                            isDesktop,
+                                            desktopScale: scale,
+                                          ),
+                                        ),
+                                      ),
+                                      SizedBox(
+                                        height: 10.rh(
+                                          isDesktop,
+                                          desktopScale: scale,
+                                        ),
+                                      ),
+                                    ],
+                                    if (isFailed &&
+                                        !state.isLastTransferIncoming &&
+                                        state.canRetryLastSend) ...[
+                                      AnimatedPressButton(
+                                        isDesktop: isDesktop,
+                                        onPressed: () => context
+                                            .read<TransferCubit>()
+                                            .retryLastSend(),
+                                        gradientColors: const [
+                                          AppColors.primary,
+                                          AppColors.primaryLight,
+                                        ],
+                                        child: _buildButtonLabel(
+                                          icon: Icons.refresh_rounded,
+                                          iconColor: Colors.white,
+                                          label: "Retry",
                                           labelStyle: TextStyle(
                                             color: Colors.white,
                                             fontSize: 13.0.rx(
@@ -887,18 +977,22 @@ class _SpeedDisplay extends StatelessWidget {
       curve: Curves.easeOutCubic,
       builder: (context, value, child) {
         final glowIntensity = (value * 3).clamp(0.0, 200.0).toInt();
-        return Text(
-          "${value.toStringAsFixed(1)} MB/s",
-          style: TextStyle(
-            color: AppColors.textPrimary,
-            fontSize: 38.0.rx(isDesktop, desktopScale: scale),
-            fontWeight: FontWeight.bold,
-            shadows: [
-              Shadow(
-                color: AppColors.primary.withAlpha(glowIntensity),
-                blurRadius: 20 + (value * 0.5).clamp(0, 15),
-              ),
-            ],
+        return FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            "${value.toStringAsFixed(1)} MB/s",
+            maxLines: 1,
+            style: TextStyle(
+              color: AppColors.textPrimary,
+              fontSize: 38.0.rx(isDesktop, desktopScale: scale),
+              fontWeight: FontWeight.bold,
+              shadows: [
+                Shadow(
+                  color: AppColors.primary.withAlpha(glowIntensity),
+                  blurRadius: 20 + (value * 0.5).clamp(0, 15),
+                ),
+              ],
+            ),
           ),
         );
       },

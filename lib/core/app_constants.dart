@@ -99,7 +99,7 @@ class AppConstants {
   static const String infoStep1Title = 'Connect';
   static const String infoStep1Desc = 'Ensure both devices are on the same Wi-Fi or Hotspot.';
   static const String infoStep2Title = 'Discover';
-  static const String infoStep2Desc = 'Devices appear automatically when "Start Receiver" is active.';
+  static const String infoStep2Desc = 'Open Daphq on both devices — nearby peers appear automatically on the radar.';
   static const String infoStep3Title = 'Send';
   static const String infoStep3Desc = 'Select a device, pick your files, and start the transfer.';
   static const String infoTip = 'Pro Tip: Use 5GHz Wi-Fi or Hotspot for lightning-fast speeds.';

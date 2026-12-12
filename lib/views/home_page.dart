@@ -117,7 +117,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       )
                     : AppBar(
                         scrolledUnderElevation: 0,
-                        leadingWidth: 60.w,
+                        leadingWidth: (60.w).clamp(54.0, 68.0).toDouble(),
                         flexibleSpace: ClipRect(
                           child: BackdropFilter(
                             filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
@@ -132,8 +132,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           padding: EdgeInsets.only(left: 12.w),
                           child: Center(
                             child: Container(
-                              width: 38.w,
-                              height: 38.w,
+                              width: (38.w).clamp(34.0, 44.0).toDouble(),
+                              height: (38.w).clamp(34.0, 44.0).toDouble(),
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
                                 color: AppColors.primary.withAlpha(25),
@@ -204,8 +204,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             padding: EdgeInsets.only(right: 12.w),
                             child: Center(
                               child: Container(
-                                width: 38.w,
-                                height: 38.w,
+                                width: (38.w).clamp(34.0, 44.0).toDouble(),
+                                height: (38.w).clamp(34.0, 44.0).toDouble(),
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
                                   color: AppColors.primary.withAlpha(25),
@@ -300,7 +300,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               ? const ClampingScrollPhysics()
                                               : const BouncingScrollPhysics(),
                                           padding: isDesktopOS
-                                              ? const EdgeInsets.all(20.0)
+                                              ? EdgeInsets.fromLTRB(
+                                                  20.0,
+                                                  20.0,
+                                                  20.0,
+                                                  constraints.maxWidth < 640
+                                                      ? 120.0
+                                                      : 20.0,
+                                                )
                                               : EdgeInsets.fromLTRB(
                                                   20.w,
                                                   10.w,
@@ -360,6 +367,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       selector: (state) => state.isAddingFiles,
                       builder: (context, isAddingFiles) {
                         if (!isAddingFiles) return const SizedBox.shrink();
+                        final bool isDesktopOS =
+                            Platform.isWindows ||
+                            Platform.isMacOS ||
+                            Platform.isLinux;
+                        final double overlayScale = isDesktopOS
+                            ? context.desktopScale
+                            : 1.0;
                         return Positioned.fill(
                           child: ClipRect(
                             child: BackdropFilter(
@@ -374,12 +388,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                       color: AppColors.primary,
                                       strokeWidth: 3,
                                     ),
-                                    SizedBox(height: 24.h),
+                                    SizedBox(
+                                      height: 24.rh(
+                                        isDesktopOS,
+                                        desktopScale: overlayScale,
+                                      ),
+                                    ),
                                     Text(
                                       "Processing files...",
                                       style: TextStyle(
                                         color: Colors.white,
-                                        fontSize: 16.sp,
+                                        fontSize: 16.rx(
+                                          isDesktopOS,
+                                          desktopScale: overlayScale,
+                                        ),
                                         fontWeight: FontWeight.w600,
                                         letterSpacing: 1.5,
                                       ),
@@ -482,6 +504,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               context: context,
               barrierDismissible: false,
               builder: (dialogContext) => AlertDialog(
+                scrollable: true,
                 backgroundColor: AppColors.dialogBackground,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16),
@@ -526,6 +549,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   }
                 },
                 child: AlertDialog(
+                  scrollable: true,
                   backgroundColor: AppColors.dialogBackground,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(16),
