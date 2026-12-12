@@ -3067,4 +3067,177 @@ void main() {
     expect(entries.first.status, 'success');
     expect(entries.first.fileSizeMB, 0.0);
   });
+
+  test('dismissProgress preserves selectedPaths on incoming completion and clears on outgoing dismissal', () async {
+    final sampleFile = File('${tempDir.path}/keep_selection.txt');
+    await sampleFile.writeAsString('queued-outgoing');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: false,
+      localPlatform: PeerPlatform.windows,
+    );
+    final lanPeer = UnifiedPeer(
+      peerId: 'lan-peer-dismiss',
+      name: 'LanPeer',
+      platform: PeerPlatform.windows,
+      lanIp: '192.168.1.95',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: false,
+        directClientCapable: false,
+        multiStreamSupported: true,
+        platform: PeerPlatform.windows,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinBox');
+    await cubit.startReceiver();
+
+    await cubit.addSelectedPaths([sampleFile.path], showLoading: false);
+    expect(cubit.state.selectedPaths, equals([sampleFile.path]));
+
+    // 1. Incoming receive completes -> dismissProgress must NOT wipe outgoing selection.
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving...',
+        fileName: 'incoming.png',
+        totalSize: 1.0,
+        transferred: 0.5,
+        progress: 0.5,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Complete!',
+        fileName: 'incoming.png',
+        totalSize: 1.0,
+        transferred: 1.0,
+        progress: 1.0,
+        phase: TransferPhase.done,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(cubit.state.isLastTransferIncoming, isTrue);
+
+    cubit.dismissProgress();
+    expect(cubit.state.showProgressView, isFalse);
+    expect(cubit.state.selectedPaths, equals([sampleFile.path]));
+
+    // 2. Outgoing send succeeds -> dismissProgress clears outgoing state cleanly.
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      onUpdate(
+        TransferModel(
+          status: 'Transfer Complete!',
+          progress: 1.0,
+          phase: TransferPhase.done,
+        ),
+      );
+    };
+    await cubit.sendToPeer(lanPeer);
+    expect(cubit.state.isLastTransferIncoming, isFalse);
+    expect(cubit.state.model.phase, TransferPhase.done);
+
+    cubit.dismissProgress();
+    expect(cubit.state.showProgressView, isFalse);
+    expect(cubit.state.selectedPaths, isEmpty);
+  });
+
+  test('multi-client Windows Mobile Hotspot picks newly joined peer IP instead of pre-existing client', () async {
+    final sampleFile = File('${tempDir.path}/multi_client_hotspot.txt');
+    await sampleFile.writeAsString('multi-client-ok');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'MyLaptopHotspot',
+      psk: 'hotspotpass123',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+    // An unrelated tablet is already connected before our peer joins.
+    fakeBridge.hostClientsToReturn = const ['192.168.137.10'];
+
+    final androidPeer = UnifiedPeer(
+      peerId: 'android-peer-multiclient',
+      name: 'Galaxy S25',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.74',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: false,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 15),
+      }) async {
+        // Simulate our Android peer joining the hotspot right after receiving joinHost.
+        fakeBridge.hostClientsToReturn = const [
+          '192.168.137.10',
+          '192.168.137.55',
+        ];
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'Omar-Laptop');
+
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
+
+    expect(fakeSender.lastTargetIp, '192.168.137.55');
+    expect(cubit.state.model.phase, TransferPhase.done);
+  });
+
+  test('removeSelectedPath cleans up both selectedPaths and selectedPathsIsDir', () async {
+    final subDir = Directory('${tempDir.path}/FolderA')..createSync();
+    final sampleFile = File('${tempDir.path}/fileA.txt')..writeAsStringSync('a');
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+
+    await cubit.addSelectedPaths(
+      [subDir.path, sampleFile.path],
+      showLoading: false,
+    );
+    expect(cubit.state.selectedPathsIsDir[subDir.path], isTrue);
+    expect(cubit.state.selectedPathsIsDir[sampleFile.path], isFalse);
+
+    cubit.removeSelectedPath(subDir.path);
+    expect(cubit.state.selectedPaths, equals([sampleFile.path]));
+    expect(cubit.state.selectedPathsIsDir.containsKey(subDir.path), isFalse);
+    expect(cubit.state.selectedPathsIsDir[sampleFile.path], isFalse);
+  });
 }

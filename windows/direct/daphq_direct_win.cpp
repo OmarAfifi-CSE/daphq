@@ -1642,15 +1642,17 @@ DaphqDirectHostInfo daphq_direct_start_host(
         info.frequency_mhz = verified_freq;
         return info;
       }
-      // Restore original AP config if start failed
-      try {
-        NetworkOperatorTetheringAccessPointConfiguration restore;
-        restore.Ssid(orig_ssid);
-        restore.Passphrase(orig_psk);
-        restore.Band(orig_band);
-        tethering.ConfigureAccessPointAsync(restore).get();
-        ap_modified = false;
-      } catch (...) {}
+      // Restore original AP config if start failed and we modified it
+      if (ap_modified) {
+        try {
+          NetworkOperatorTetheringAccessPointConfiguration restore;
+          restore.Ssid(orig_ssid);
+          restore.Passphrase(orig_psk);
+          restore.Band(orig_band);
+          tethering.ConfigureAccessPointAsync(restore).get();
+          ap_modified = false;
+        } catch (...) {}
+      }
     }
   } catch (...) {
     if (ap_modified && tethering_for_restore) {

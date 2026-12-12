@@ -580,6 +580,8 @@ class TransferCubit extends Cubit<TransferState> {
         _setActiveDirectFrequency(hostInfo.frequencyMhz);
         _scheduleHostedDirectWatchdog();
         if (req.useReverseConnect && req.port > 0) {
+          final preExistingClients =
+              (await _directBridge.getDirectHostClients()).toSet();
           unawaited(
             _waitForHostedClientAndReverseAccept(
               port: req.port,
@@ -588,6 +590,7 @@ class TransferCubit extends Cubit<TransferState> {
                   req.senderFingerprint ?? trust.trustedFingerprint,
               reverseToken: req.reverseToken,
               frequencyMhz: hostInfo.frequencyMhz,
+              preExistingClients: preExistingClients,
             ),
           );
         }
@@ -869,15 +872,55 @@ class TransferCubit extends Cubit<TransferState> {
     });
   }
 
+  Future<bool> _probeDirectHostClientPort(String ip, int port) async {
+    Socket? sock;
+    try {
+      sock = await Socket.connect(
+        ip,
+        port,
+        timeout: const Duration(milliseconds: 500),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      sock?.destroy();
+    }
+  }
+
   Future<String?> _waitForHostedClientIp({
     required bool Function() isAborted,
+    Set<String> preExistingClients = const <String>{},
+    int? probePort,
     Duration timeout = const Duration(seconds: 26),
   }) async {
     final deadline = DateTime.now().add(timeout);
     while (!isClosed && !isAborted()) {
       final clients = await _directBridge.getDirectHostClients();
-      if (clients.isNotEmpty) {
+      if (clients.length == 1) {
         return clients.first;
+      }
+      if (clients.length > 1) {
+        final newClients = clients
+            .where((ip) => !preExistingClients.contains(ip))
+            .toList(growable: false);
+        if (newClients.length == 1) {
+          return newClients.first;
+        }
+        final candidates = newClients.isNotEmpty ? newClients : clients;
+        if (probePort != null && probePort > 0) {
+          final results = await Future.wait(
+            candidates.map(
+              (ip) async =>
+                  (ip: ip, ok: await _probeDirectHostClientPort(ip, probePort)),
+            ),
+          );
+          for (final r in results) {
+            if (r.ok) return r.ip;
+          }
+        } else {
+          return candidates.first;
+        }
       }
       if (DateTime.now().isAfter(deadline)) break;
       await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -891,10 +934,13 @@ class TransferCubit extends Cubit<TransferState> {
     String? expectedSenderFingerprint,
     String? reverseToken,
     int? frequencyMhz,
+    Set<String> preExistingClients = const <String>{},
   }) async {
     try {
       final clientIp = await _waitForHostedClientIp(
         isAborted: () => !_activeHostedDirectSession,
+        preExistingClients: preExistingClients,
+        probePort: port,
       );
       if (clientIp == null ||
           isClosed ||
@@ -1018,6 +1064,8 @@ class TransferCubit extends Cubit<TransferState> {
       }
       _scheduleHostedDirectWatchdog();
       if (event.useReverseConnect && event.port > 0) {
+        final preExistingClients =
+            (await _directBridge.getDirectHostClients()).toSet();
         unawaited(
           _waitForHostedClientAndReverseAccept(
             port: event.port,
@@ -1026,6 +1074,7 @@ class TransferCubit extends Cubit<TransferState> {
                 event.peerFingerprint ?? trusted?.certFingerprint,
             reverseToken: event.reverseToken,
             frequencyMhz: hostInfo.frequencyMhz,
+            preExistingClients: preExistingClients,
           ),
         );
       }
@@ -1880,7 +1929,11 @@ class TransferCubit extends Cubit<TransferState> {
 
   void removeSelectedPath(String path) {
     final newList = List<String>.from(state.selectedPaths)..remove(path);
-    _safeEmit(state.copyWith(selectedPaths: newList));
+    final newDirs = Map<String, bool>.from(state.selectedPathsIsDir)
+      ..remove(path);
+    _safeEmit(
+      state.copyWith(selectedPaths: newList, selectedPathsIsDir: newDirs),
+    );
   }
 
   int _sessionRevision = 0;
@@ -2760,6 +2813,8 @@ class TransferCubit extends Cubit<TransferState> {
           onUpdate: onUpdate,
         );
       } else {
+        final preExistingClients =
+            (await _directBridge.getDirectHostClients()).toSet();
         final signaled = await dispatchJoinHost(_activeListenPort);
         if (!signaled) {
           throw 'Could not signal Direct 5GHz link to ${peer.name}.';
@@ -2770,9 +2825,13 @@ class TransferCubit extends Cubit<TransferState> {
           ),
         );
         final int activeSendToken = _sendSessionToken;
+        final int targetPeerPort =
+            peer.port > 0 ? peer.port : AppConstants.transferPort;
         final clientIp = await _waitForHostedClientIp(
           isAborted: () =>
               _sendSessionToken != activeSendToken || _activeDirectJoinFailed,
+          preExistingClients: preExistingClients,
+          probePort: targetPeerPort,
         );
         if (clientIp == null) {
           throw _activeDirectJoinFailed
@@ -3125,6 +3184,10 @@ class TransferCubit extends Cubit<TransferState> {
     _pendingHostReadyExpectedFpPrefix = null;
     _activeDirectRouteLabel = null;
     _activeDirectFrequencyMhz = null;
+    _activeDirectJoinFailed = false;
+    _activeDirectPeerId = null;
+    _activeDirectExpectedFp = null;
+    _activeDirectExpectedFpPrefix = null;
     _isDirectTransferActive = false;
     _directBridge.stopDirectSession();
     discoveryService.setTransientStatusSuppressed(false);
@@ -3200,16 +3263,24 @@ class TransferCubit extends Cubit<TransferState> {
     if (folder == null) return;
 
     try {
+      final dir = Directory(folder);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final String normalized = Platform.isWindows
+          ? p.normalize(folder).replaceAll('/', '\\')
+          : p.normalize(folder);
+
       if (Platform.isWindows) {
-        await Process.run('explorer.exe', [folder]);
+        await Process.run('explorer.exe', [normalized]);
       } else if (Platform.isMacOS) {
-        await Process.run('open', [folder]);
+        await Process.run('open', [normalized]);
       } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [folder]);
+        await Process.run('xdg-open', [normalized]);
       } else if (Platform.isAndroid) {
         // Use native MethodChannel for Android to avoid library issues
         const platform = MethodChannel('com.omarafifi.daphq/file_manager');
-        await platform.invokeMethod('openFolder', {'path': folder});
+        await platform.invokeMethod('openFolder', {'path': normalized});
       }
     } catch (e) {
       if (Platform.isAndroid) {
@@ -3226,7 +3297,12 @@ class TransferCubit extends Cubit<TransferState> {
   }
 
   void dismissProgress() {
-    clearSelection(); // Aggressively clean cache and reset UI when user is done with the transfer session
+    // Only clear outgoing selection / Android share cache when dismissing an
+    // outgoing transfer — never wipe queued outgoing files when dismissing an
+    // incoming receive.
+    if (!state.isLastTransferIncoming) {
+      clearSelection();
+    }
 
     _safeEmit(
       state.copyWith(
