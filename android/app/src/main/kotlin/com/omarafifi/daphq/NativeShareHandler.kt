@@ -17,33 +17,46 @@ import java.security.MessageDigest
 
 private const val TAG = "NativeShareHandler"
 
-class NativeShareHandler(private val context: Context, messenger: BinaryMessenger) {
+class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
+    private val appContext: Context = context.applicationContext
+    private val methodChannel = MethodChannel(messenger, "com.omarafifi.daphq/share_manager")
+    private val eventChannel = EventChannel(messenger, "com.omarafifi.daphq/share_stream")
     private var eventSink: EventChannel.EventSink? = null
     private val pendingPaths = mutableListOf<String>()
     var wasLaunchedFromShare = false
     
     private var shareJob: Job? = null
+    @Volatile
     private var isFirstIntent = true
     private val shareScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
-        MethodChannel(messenger, "com.omarafifi.daphq/share_manager").setMethodCallHandler { call, result ->
+        methodChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "wasLaunchedFromShare" -> result.success(wasLaunchedFromShare)
                 "cancelShare" -> {
-                    cancelCurrentShare()
-                    cleanShareCache()
+                    val prev = shareJob
+                    prev?.cancel()
+                    shareJob = shareScope.launch {
+                        try {
+                            prev?.join()
+                        } catch (_: CancellationException) {}
+                        cleanShareCache()
+                    }
                     result.success(true)
                 }
                 "cleanShareCache" -> {
-                    cleanShareCache()
+                    val prev = shareJob
+                    if (prev == null || !prev.isActive) {
+                        shareJob = shareScope.launch { cleanShareCache() }
+                    }
                     result.success(true)
                 }
                 else -> result.notImplemented()
             }
         }
 
-        EventChannel(messenger, "com.omarafifi.daphq/share_stream").setStreamHandler(
+        eventChannel.setStreamHandler(
             object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     eventSink = events
@@ -111,15 +124,20 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
     }
 
     private fun processUris(uris: List<Uri>) {
-        cancelCurrentShare() // Cancel any ongoing share before starting a new one
-        
-        if (isFirstIntent) {
-            cleanShareCache()
-            isFirstIntent = false
-        }
-        
+        val previousJob = shareJob
+        previousJob?.cancel()
+        val shouldCleanFirst = isFirstIntent
+        isFirstIntent = false
+
         shareJob = shareScope.launch {
-            val shareCacheDir = File(context.externalCacheDir ?: context.cacheDir, "daphq_shared")
+            try {
+                previousJob?.join()
+            } catch (_: CancellationException) {}
+            if (!isActive) return@launch
+            if (shouldCleanFirst) {
+                cleanShareCache()
+            }
+            val shareCacheDir = File(appContext.externalCacheDir ?: appContext.cacheDir, "daphq_shared")
             if (!shareCacheDir.exists()) shareCacheDir.mkdirs()
             val canonicalCachePrefix = shareCacheDir.canonicalPath + File.separator
 
@@ -155,7 +173,7 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
                     }
                     destFile = candidate
 
-                    val input = context.contentResolver.openInputStream(uri)
+                    val input = appContext.contentResolver.openInputStream(uri)
                         ?: throw IOException("Unable to open input stream for shared URI")
                     input.use { stream ->
                         FileOutputStream(candidate).use { output ->
@@ -245,13 +263,24 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
 
     private fun cleanShareCache() {
         try {
-            val shareCacheDir = File(context.externalCacheDir ?: context.cacheDir, "daphq_shared")
+            val shareCacheDir = File(appContext.externalCacheDir ?: appContext.cacheDir, "daphq_shared")
             if (shareCacheDir.exists()) {
                 shareCacheDir.deleteRecursively()
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.w(TAG, "Failed to clean share cache: $e")
         }
+    }
+
+    fun destroy() {
+        cancelCurrentShare()
+        shareScope.cancel()
+        synchronized(pendingPaths) {
+            pendingPaths.clear()
+        }
+        eventSink = null
+        methodChannel.setMethodCallHandler(null)
+        eventChannel.setStreamHandler(null)
     }
 
     private fun sha256HexPrefix(input: String, hexChars: Int): String {
@@ -272,7 +301,7 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
         var result: String? = null
         if (uri.scheme == "content") {
             try {
-                context.contentResolver.query(
+                appContext.contentResolver.query(
                     uri,
                     arrayOf(OpenableColumns.DISPLAY_NAME),
                     null,

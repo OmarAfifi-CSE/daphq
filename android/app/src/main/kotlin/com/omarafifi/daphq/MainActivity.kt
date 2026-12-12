@@ -5,28 +5,33 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 
 class MainActivity: FlutterActivity() {
-    private lateinit var shareHandler: NativeShareHandler
-    private lateinit var folderHandler: NativeFolderHandler
+    private var shareHandler: NativeShareHandler? = null
+    private var folderHandler: NativeFolderHandler? = null
     private var directFabricHandler: DirectFabricHandler? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         
-        folderHandler = NativeFolderHandler(this, messenger)
-        shareHandler = NativeShareHandler(this, messenger)
+        folderHandler = NativeFolderHandler(applicationContext, messenger)
+        shareHandler = NativeShareHandler(applicationContext, messenger)
         directFabricHandler = DirectFabricHandler(applicationContext, messenger)
 
         // Process initial intent
-        shareHandler.handleIntent(intent)
+        shareHandler?.handleIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        shareHandler.handleIntent(intent)
+        setIntent(intent)
+        shareHandler?.handleIntent(intent)
     }
 
     override fun onDestroy() {
+        folderHandler?.destroy()
+        folderHandler = null
+        shareHandler?.destroy()
+        shareHandler = null
         directFabricHandler?.destroy()
         directFabricHandler = null
         super.onDestroy()

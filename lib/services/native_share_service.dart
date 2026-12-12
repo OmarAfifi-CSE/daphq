@@ -14,14 +14,17 @@ class NativeShareService {
   );
 
   static final List<String> _buffer = [];
-  static bool _isFlushing = false;
+  static Timer? _flushTimer;
   static StreamSubscription<dynamic>? _subscription;
 
   static void init(BuildContext context) {
     final cubit = context.read<TransferCubit>();
+    _flushTimer?.cancel();
+    _flushTimer = null;
     _subscription?.cancel();
     _subscription = _stream.receiveBroadcastStream().listen(
       (dynamic event) {
+        if (cubit.isClosed) return;
         if (event is String) {
           if (event.startsWith('{') && event.contains('"status"')) {
             try {
@@ -40,9 +43,7 @@ class NativeShareService {
           } else {
             // It's a file path
             _buffer.add(event);
-            if (!_isFlushing) {
-              _scheduleFlush(cubit);
-            }
+            _scheduleFlush(cubit);
           }
         }
       },
@@ -53,15 +54,17 @@ class NativeShareService {
   }
 
   static void _scheduleFlush(TransferCubit cubit) {
-    _isFlushing = true;
-    Future.delayed(const Duration(milliseconds: 200), () {
+    if (_flushTimer?.isActive ?? false) return;
+    _flushTimer = Timer(const Duration(milliseconds: 200), () {
+      _flushTimer = null;
       _flushBuffer(cubit);
-      _isFlushing = false;
     });
   }
 
   static void _flushBuffer(TransferCubit cubit) {
-    if (_buffer.isNotEmpty) {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    if (_buffer.isNotEmpty && !cubit.isClosed) {
       final pathsToProcess = List<String>.from(_buffer);
       _buffer.clear();
       cubit.addSelectedPaths(pathsToProcess, showLoading: false);
@@ -70,6 +73,8 @@ class NativeShareService {
 
   static Future<void> cancel() async {
     try {
+      _flushTimer?.cancel();
+      _flushTimer = null;
       _buffer.clear();
       await _channel.invokeMethod('cancelShare');
       debugPrint('NativeShareService: Cancelled ongoing share operation.');
@@ -79,6 +84,8 @@ class NativeShareService {
   }
 
   static Future<void> dispose() async {
+    _flushTimer?.cancel();
+    _flushTimer = null;
     _buffer.clear();
     await _subscription?.cancel();
     _subscription = null;
