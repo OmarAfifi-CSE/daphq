@@ -1,6 +1,6 @@
 name: daphq
 description: "A high-performance, raw TCP-based file transfer utility for seamless cross-platform data synchronization."
-homepage: https://omarafifi-cse.github.io/daphq/
+homepage: https://daphq.omar-afifi.com/
 publish_to: 'none'
 
 version: 3.0.0+10

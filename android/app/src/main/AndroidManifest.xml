@@ -29,7 +29,7 @@
         android:label="Daphq"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
-        <meta-data android:name="website" android:value="https://omarafifi-cse.github.io/daphq/" />
+        <meta-data android:name="website" android:value="https://daphq.omar-afifi.com/" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

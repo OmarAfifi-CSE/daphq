@@ -1,5 +1,5 @@
 <div align="center">
-  <a href="https://omarafifi-cse.github.io/daphq/">
+  <a href="https://daphq.omar-afifi.com/">
     <img src="assets/logo.png" alt="Daphq Logo" width="112" height="112">
   </a>
 
@@ -8,7 +8,7 @@
   <p><i>Move gigabytes of photos, 4K videos, and entire folders directly between Windows and Android at full 5GHz Wi-Fi speed.</i></p>
 
   <p>
-    <a href="https://omarafifi-cse.github.io/daphq/"><img alt="Official Website" src="https://img.shields.io/badge/Website-omarafifi--cse.github.io%2Fdaphq-448AFF?style=for-the-badge&logo=google-chrome&logoColor=white&labelColor=0A0A1A"></a>
+    <a href="https://daphq.omar-afifi.com/"><img alt="Official Website" src="https://img.shields.io/badge/Website-daphq.omar--afifi.com-448AFF?style=for-the-badge&logo=google-chrome&logoColor=white&labelColor=0A0A1A"></a>
     <a href="https://github.com/OmarAfifi-CSE/daphq/releases/latest"><img alt="Download Latest Release" src="https://img.shields.io/github/v/release/omarafifi-cse/daphq?style=for-the-badge&color=34D399&logo=github&label=Download&labelColor=0A0A1A"></a>
     <a href="https://github.com/OmarAfifi-CSE/daphq/blob/master/LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/omarafifi-cse/daphq?style=for-the-badge&color=448AFF&labelColor=0A0A1A"></a>
   </p>
@@ -101,7 +101,7 @@ device getting the files.            on your Orbital Radar.              deviceâ
 Get the latest ready-to-run builds for **Windows 10/11** and **Android** from the website or GitHub Releases:
 
 <div align="center">
-  <a href="https://omarafifi-cse.github.io/daphq/#download">
+  <a href="https://daphq.omar-afifi.com/#download">
     <img src="https://img.shields.io/badge/Website-Get_Daphq-448AFF?style=for-the-badge&logo=google-chrome&logoColor=white&labelColor=0A0A1A" alt="Download from Daphq Website">
   </a>
   <a href="https://github.com/OmarAfifi-CSE/daphq/releases/latest">
