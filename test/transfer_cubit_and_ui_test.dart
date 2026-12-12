@@ -16,6 +16,7 @@ import 'package:daphq/models/discovery_model.dart';
 import 'package:daphq/models/transfer_model.dart';
 import 'package:daphq/security/trusted_devices_service.dart';
 import 'package:daphq/services/history_service.dart';
+import 'package:daphq/views/widgets/common/animated_background.dart';
 import 'package:daphq/views/widgets/common/custom_snackbar.dart';
 import 'package:daphq/views/widgets/common/daphq_card.dart';
 import 'package:daphq/views/widgets/common/history_dialog.dart';
@@ -1188,6 +1189,106 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.text('Wi-Fi Network • Encrypted'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'TransferProgressView does not flash slow-speed banner during waitingAuth or analyzing phases',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 690));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            model: TransferModel(
+              phase: TransferPhase.analyzing,
+              status: 'Analyzing...',
+              analyzeCount: 10,
+              routeLabel: 'Wi-Fi Network',
+              speed: 0.0,
+            ),
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: const TransferProgressView(isDesktop: false),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        for (int i = 1; i <= 8; i++) {
+          cubit.pushState(
+            TransferState(
+              showProgressView: true,
+              isTransferring: true,
+              model: TransferModel(
+                phase: i <= 4
+                    ? TransferPhase.analyzing
+                    : TransferPhase.waitingAuth,
+                status: i <= 4
+                    ? 'Analyzing...'
+                    : 'Waiting for Peer to accept...',
+                routeLabel: 'Wi-Fi Network',
+                speed: 0.0,
+                transferred: 0.0,
+                progress: 0.0,
+              ),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        expect(
+          find.text('Slow speed? Get 10x faster speed now!'),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'AnimatedBackground and OrbitalRadar animate cleanly across frames without painter errors',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(400, 720));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            isReceiving: true,
+            discoveredDevices: [
+              DiscoveryModel(
+                ip: '192.168.1.44',
+                name: 'Pixel 9',
+                lastSeen: DateTime.now(),
+              ),
+            ],
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: const Stack(
+              children: [
+                AnimatedBackground(particleCount: 20),
+                Center(child: OrbitalRadar(isDesktop: false, size: 280)),
+              ],
+            ),
+          ),
+        );
+
+        for (int i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(find.text('Pixel 9'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

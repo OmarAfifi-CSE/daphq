@@ -17,6 +17,7 @@ class _AnimatedBackgroundState extends State<AnimatedBackground>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late final List<_Particle> _particles;
+  late final _ParticlePainter _painter;
   final Stopwatch _stopwatch = Stopwatch();
 
   @override
@@ -52,28 +53,34 @@ class _AnimatedBackgroundState extends State<AnimatedBackground>
       vsync: this,
       duration: const Duration(seconds: 10),
     )..repeat();
+    _painter = _ParticlePainter(
+      particles: _particles,
+      stopwatch: _stopwatch,
+      repaint: _controller,
+    );
   }
 
   @override
   void dispose() {
+    _stopwatch.stop();
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final screenSize = MediaQuery.sizeOf(context);
     return IgnorePointer(
       child: RepaintBoundary(
-        child: AnimatedBuilder(
-          animation: _controller,
-          builder: (context, _) {
-            return CustomPaint(
-              painter: _ParticlePainter(
-                particles: _particles,
-                time: _stopwatch.elapsedMilliseconds / 10000.0,
-              ),
-              size: Size.infinite,
-            );
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final double w = constraints.maxWidth.isFinite
+                ? constraints.maxWidth
+                : screenSize.width;
+            final double h = constraints.maxHeight.isFinite
+                ? constraints.maxHeight
+                : screenSize.height;
+            return CustomPaint(painter: _painter, size: Size(w, h));
           },
         ),
       ),
@@ -98,9 +105,10 @@ class _Particle {
 
 class _ParticlePainter extends CustomPainter {
   final List<_Particle> particles;
-  final double time;
+  final Stopwatch stopwatch;
 
-  // Reused Paints across frames to avoid per-frame allocations inside 120 FPS paint.
+  // Reused Paints and buffers across frames — persistent because painter is
+  // driven by super(repaint: _controller) instead of recreated per vsync.
   final Paint _particlePaint = Paint()..style = PaintingStyle.fill;
   final Paint _linePaint = Paint()
     ..style = PaintingStyle.stroke
@@ -110,11 +118,17 @@ class _ParticlePainter extends CustomPainter {
   Rect _cachedGradientRect = Rect.zero;
   List<Offset>? _positionsBuffer;
 
-  _ParticlePainter({required this.particles, required this.time});
+  _ParticlePainter({
+    required this.particles,
+    required this.stopwatch,
+    super.repaint,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
+
+    final double time = stopwatch.elapsedMilliseconds / 10000.0;
 
     // Subtle radial gradient overlay from center (cached for static bounds)
     if (_cachedGradientSize != size) {
@@ -192,6 +206,7 @@ class _ParticlePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ParticlePainter oldDelegate) {
-    return oldDelegate.time != time || oldDelegate.particles != particles;
+    return oldDelegate.particles != particles ||
+        oldDelegate.stopwatch != stopwatch;
   }
 }

@@ -120,6 +120,17 @@ class _UnifiedDashboardState extends State<UnifiedDashboard> {
     final cubit = context.read<TransferCubit>();
 
     return BlocBuilder<TransferCubit, TransferState>(
+      buildWhen: (previous, current) =>
+          previous.isReceiving != current.isReceiving ||
+          previous.deviceName != current.deviceName ||
+          previous.isLocatingFolder != current.isLocatingFolder ||
+          previous.isTransferring != current.isTransferring ||
+          previous.receiveFolder != current.receiveFolder ||
+          previous.selectedPaths != current.selectedPaths ||
+          previous.localRadioCapabilities != current.localRadioCapabilities ||
+          previous.trustedDevices != current.trustedDevices ||
+          previous.isDirectLinkConnecting != current.isDirectLinkConnecting ||
+          previous.directLinkStatus != current.directLinkStatus,
       builder: (context, state) {
         return Column(
           key: const ValueKey('simple_mode_radar'),

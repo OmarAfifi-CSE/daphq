@@ -143,7 +143,7 @@ class TrustedDevicesDialog extends StatelessWidget {
                               ),
                               SizedBox(height: 4),
                               Text(
-                                'Check "Trust this device" when receiving a transfer or scan a QR token to enable instant zero-prompt transfers.',
+                                'Check "Trust this device" when accepting a transfer to enable instant zero-prompt transfers.',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   color: AppColors.textMuted,

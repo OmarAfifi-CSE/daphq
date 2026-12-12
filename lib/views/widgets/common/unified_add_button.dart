@@ -147,6 +147,8 @@ class _UnifiedAddButtonState extends State<UnifiedAddButton> {
     final scale = isDesktop ? context.desktopScale : 1.0;
 
     return BlocBuilder<TransferCubit, TransferState>(
+      buildWhen: (previous, current) =>
+          previous.isAddingFiles != current.isAddingFiles,
       builder: (context, state) {
         final cubit = context.read<TransferCubit>();
         final isLoading = state.isAddingFiles;

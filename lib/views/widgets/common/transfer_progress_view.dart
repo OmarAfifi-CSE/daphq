@@ -116,12 +116,15 @@ class _TransferProgressViewState extends State<TransferProgressView> {
         final model = state.model;
         final (:isDone, :isFailed) = _classifyTransferStatus(model, state);
 
-        final bool isActive =
+        final bool isTransferringBytes =
             (state.isTransferring || state.isReceivingActive) &&
             !isDone &&
-            !isFailed;
+            !isFailed &&
+            (model.phase == TransferPhase.sending ||
+                model.phase == TransferPhase.receiving) &&
+            model.transferred > 0;
 
-        if (!isActive || _isDirect5gRoute(model.routeLabel)) {
+        if (!isTransferringBytes || _isDirect5gRoute(model.routeLabel)) {
           if (_showSlowSpeedBanner) {
             setState(() {
               _showSlowSpeedBanner = false;

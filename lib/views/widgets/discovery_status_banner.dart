@@ -26,6 +26,7 @@ class _DiscoveryStatusBannerState extends State<DiscoveryStatusBanner> {
   void initState() {
     super.initState();
     _statusSubscription = widget.discoveryService.statusStream.listen((status) {
+      if (!mounted) return;
       if (status == ServiceStatus.discovering &&
           (_lastStatus == ServiceStatus.recovering || _lastStatus == ServiceStatus.failed)) {
         setState(() {

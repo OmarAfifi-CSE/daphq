@@ -42,6 +42,14 @@ class _UpdateDialogState extends State<UpdateDialog> {
   double _downloadProgress = 0.0;
   String _downloadStatus = '';
   String _errorMessage = '';
+  http.Client? _activeClient;
+
+  @override
+  void dispose() {
+    _activeClient?.close();
+    _activeClient = null;
+    super.dispose();
+  }
 
   Future<void> _launchUpdateUrlFallback() async {
     final Uri url = Uri.parse(AppConstants.websiteUrl);
@@ -59,10 +67,13 @@ class _UpdateDialogState extends State<UpdateDialog> {
     });
 
     final client = http.Client();
+    _activeClient = client;
     File? partialFile;
     try {
       final request = http.Request('GET', Uri.parse(widget.downloadUrl));
-      final http.StreamedResponse response = await client.send(request);
+      final http.StreamedResponse response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 20));
 
       if (response.statusCode != 200) {
         throw Exception('Download failed with status: ${response.statusCode}');
@@ -213,6 +224,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
         });
       }
     } finally {
+      if (identical(_activeClient, client)) {
+        _activeClient = null;
+      }
       client.close();
     }
   }

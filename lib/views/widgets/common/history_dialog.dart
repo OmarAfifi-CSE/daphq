@@ -112,9 +112,12 @@ class _HistoryDialogState extends State<HistoryDialog> {
         return;
       }
       final result = await OpenFilex.open(path);
-      if (result.type != ResultType.done &&
-          result.type != ResultType.noAppToOpen &&
-          mounted) {
+      if (result.type == ResultType.noAppToOpen && mounted) {
+        CustomSnackBar.show(
+          context,
+          message: 'No app available to open this file.',
+        );
+      } else if (result.type != ResultType.done && mounted) {
         CustomSnackBar.show(
           context,
           message: 'Could not open file: ${result.message}',

@@ -27,6 +27,8 @@ class _OrbitalRadarState extends State<OrbitalRadar>
   late final AnimationController _rotationController;
   late final AnimationController _pulseController;
   final Stopwatch _stopwatch = Stopwatch();
+  RadarSweepPainter? _sweepPainter;
+  double? _sweepPainterScale;
 
   @override
   void initState() {
@@ -44,6 +46,7 @@ class _OrbitalRadarState extends State<OrbitalRadar>
 
   @override
   void dispose() {
+    _stopwatch.stop();
     _rotationController.dispose();
     _pulseController.dispose();
     super.dispose();
@@ -89,6 +92,16 @@ class _OrbitalRadarState extends State<OrbitalRadar>
     final cubit = context.read<TransferCubit>();
     final double radarSize = widget.size;
 
+    if (_sweepPainter == null || _sweepPainterScale != scale) {
+      _sweepPainterScale = scale;
+      _sweepPainter = RadarSweepPainter(
+        rotation: _rotationController,
+        isScanning: true,
+        color: AppColors.primary,
+        scale: scale,
+      );
+    }
+
     return BlocBuilder<TransferCubit, TransferState>(
       buildWhen: (previous, current) =>
           previous.isReceiving != current.isReceiving ||
@@ -111,22 +124,12 @@ class _OrbitalRadarState extends State<OrbitalRadar>
               children: [
                 // 1. Radar paint: orbits, sweep, crosshairs, grid dots
                 RepaintBoundary(
-                  child: AnimatedBuilder(
-                    animation: _rotationController,
-                    builder: (context, child) {
-                      return CustomPaint(
-                        size: Size(
-                          radarSize.rx(isDesktop),
-                          radarSize.rx(isDesktop),
-                        ),
-                        painter: RadarSweepPainter(
-                          angle: _rotationController.value * 2.0 * math.pi,
-                          isScanning: true,
-                          color: AppColors.primary,
-                          scale: scale,
-                        ),
-                      );
-                    },
+                  child: CustomPaint(
+                    size: Size(
+                      radarSize.rx(isDesktop),
+                      radarSize.rx(isDesktop),
+                    ),
+                    painter: _sweepPainter,
                   ),
                 ),
 
@@ -269,171 +272,173 @@ class _OrbitalRadarState extends State<OrbitalRadar>
                           child: child!,
                         );
                       },
-                      child: GestureDetector(
-                        onTap: () => DeviceTransferMenu.show(
-                          context,
-                          device.ip,
-                          device.name,
-                          isDesktop,
-                          peer: unifiedPeer,
-                        ),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: Container(
-                            width: nodeWidth,
-                            height: nodeHeight,
-                            color: Colors.transparent,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                // Device node with glass-bubble effect + trust/transport overlays
-                                SizedBox(
-                                  width: 44.rx(isDesktop, desktopScale: scale),
-                                  height: 44.rx(isDesktop, desktopScale: scale),
-                                  child: Stack(
-                                    clipBehavior: Clip.none,
-                                    children: [
-                                      Container(
-                                        width: 44.rx(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                        height: 44.rx(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          gradient: LinearGradient(
-                                            colors: [
-                                              (isTrustedPeer
-                                                      ? AppColors.success
-                                                      : AppColors.primary)
-                                                  .withAlpha(30),
-                                              (isTrustedPeer
-                                                      ? AppColors.success
-                                                      : AppColors.primary)
-                                                  .withAlpha(8),
-                                            ],
-                                            begin: Alignment.topLeft,
-                                            end: Alignment.bottomRight,
+                      child: RepaintBoundary(
+                        child: GestureDetector(
+                          onTap: () => DeviceTransferMenu.show(
+                            context,
+                            device.ip,
+                            device.name,
+                            isDesktop,
+                            peer: unifiedPeer,
+                          ),
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            child: Container(
+                              width: nodeWidth,
+                              height: nodeHeight,
+                              color: Colors.transparent,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // Device node with glass-bubble effect + trust/transport overlays
+                                  SizedBox(
+                                    width: 44.rx(isDesktop, desktopScale: scale),
+                                    height: 44.rx(isDesktop, desktopScale: scale),
+                                    child: Stack(
+                                      clipBehavior: Clip.none,
+                                      children: [
+                                        Container(
+                                          width: 44.rx(
+                                            isDesktop,
+                                            desktopScale: scale,
                                           ),
-                                          boxShadow: [
-                                            BoxShadow(
+                                          height: 44.rx(
+                                            isDesktop,
+                                            desktopScale: scale,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            gradient: LinearGradient(
+                                              colors: [
+                                                (isTrustedPeer
+                                                        ? AppColors.success
+                                                        : AppColors.primary)
+                                                    .withAlpha(30),
+                                                (isTrustedPeer
+                                                        ? AppColors.success
+                                                        : AppColors.primary)
+                                                    .withAlpha(8),
+                                              ],
+                                              begin: Alignment.topLeft,
+                                              end: Alignment.bottomRight,
+                                            ),
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color:
+                                                    (isTrustedPeer
+                                                            ? AppColors.success
+                                                            : AppColors.primary)
+                                                        .withAlpha(25),
+                                                blurRadius: 12.rr(
+                                                  isDesktop,
+                                                  desktopScale: scale,
+                                                ),
+                                                spreadRadius: 2.rr(
+                                                  isDesktop,
+                                                  desktopScale: scale,
+                                                ),
+                                              ),
+                                            ],
+                                            border: Border.all(
                                               color:
                                                   (isTrustedPeer
                                                           ? AppColors.success
                                                           : AppColors.primary)
-                                                      .withAlpha(25),
-                                              blurRadius: 12.rr(
-                                                isDesktop,
-                                                desktopScale: scale,
-                                              ),
-                                              spreadRadius: 2.rr(
+                                                      .withAlpha(
+                                                        isTrustedPeer ? 140 : 70,
+                                                      ),
+                                              width: isTrustedPeer ? 1.4 : 1.0,
+                                            ),
+                                          ),
+                                          child: Center(
+                                            child: SleekDeviceIcon(
+                                              isLaptop: isLaptopDevice,
+                                              color:
+                                                  (isTrustedPeer
+                                                          ? AppColors.successLight
+                                                          : AppColors.primaryLight)
+                                                      .withAlpha(210),
+                                              size: 18.rx(
                                                 isDesktop,
                                                 desktopScale: scale,
                                               ),
                                             ),
-                                          ],
-                                          border: Border.all(
-                                            color:
-                                                (isTrustedPeer
-                                                        ? AppColors.success
-                                                        : AppColors.primary)
-                                                    .withAlpha(
-                                                      isTrustedPeer ? 140 : 70,
-                                                    ),
-                                            width: isTrustedPeer ? 1.4 : 1.0,
                                           ),
                                         ),
-                                        child: Center(
-                                          child: SleekDeviceIcon(
-                                            isLaptop: isLaptopDevice,
-                                            color:
-                                                (isTrustedPeer
-                                                        ? AppColors.successLight
-                                                        : AppColors.primaryLight)
-                                                    .withAlpha(210),
-                                            size: 18.rx(
+                                        if (isTrustedPeer)
+                                          Positioned(
+                                            top: -2.rx(
                                               isDesktop,
                                               desktopScale: scale,
                                             ),
+                                            right: -3.rx(
+                                              isDesktop,
+                                              desktopScale: scale,
+                                            ),
+                                            child: Container(
+                                              padding: EdgeInsets.all(
+                                                2.rx(
+                                                  isDesktop,
+                                                  desktopScale: scale,
+                                                ),
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: AppColors.success,
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                  color: AppColors.background,
+                                                  width: 1.5,
+                                                ),
+                                              ),
+                                              child: Icon(
+                                                Icons.verified_user_rounded,
+                                                size: 9.rx(
+                                                  isDesktop,
+                                                  desktopScale: scale,
+                                                ),
+                                                color: Colors.white,
+                                              ),
+                                            ),
                                           ),
-                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  SizedBox(
+                                    height: 6.rh(isDesktop, desktopScale: scale),
+                                  ),
+                                  // Label Text
+                                  Expanded(
+                                    child: OverflowBox(
+                                      maxWidth: 180.0.rx(
+                                        isDesktop,
+                                        desktopScale: scale,
                                       ),
-                                      if (isTrustedPeer)
-                                        Positioned(
-                                          top: -2.rx(
+                                      minWidth: 0,
+                                      child: Text(
+                                        device.name,
+                                        textAlign: TextAlign.center,
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        overflow: TextOverflow.visible,
+                                        style: TextStyle(
+                                          color: AppColors.textSecondary,
+                                          fontSize: 10.rx(
                                             isDesktop,
                                             desktopScale: scale,
                                           ),
-                                          right: -3.rx(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                          child: Container(
-                                            padding: EdgeInsets.all(
-                                              2.rx(
-                                                isDesktop,
-                                                desktopScale: scale,
-                                              ),
+                                          fontWeight: FontWeight.w600,
+                                          shadows: const [
+                                            Shadow(
+                                              color: Colors.black,
+                                              blurRadius: 4,
                                             ),
-                                            decoration: BoxDecoration(
-                                              color: AppColors.success,
-                                              shape: BoxShape.circle,
-                                              border: Border.all(
-                                                color: AppColors.background,
-                                                width: 1.5,
-                                              ),
-                                            ),
-                                            child: Icon(
-                                              Icons.verified_user_rounded,
-                                              size: 9.rx(
-                                                isDesktop,
-                                                desktopScale: scale,
-                                              ),
-                                              color: Colors.white,
-                                            ),
-                                          ),
+                                          ],
                                         ),
-                                    ],
-                                  ),
-                                ),
-                                SizedBox(
-                                  height: 6.rh(isDesktop, desktopScale: scale),
-                                ),
-                                // Label Text
-                                Expanded(
-                                  child: OverflowBox(
-                                    maxWidth: 180.0.rx(
-                                      isDesktop,
-                                      desktopScale: scale,
-                                    ),
-                                    minWidth: 0,
-                                    child: Text(
-                                      device.name,
-                                      textAlign: TextAlign.center,
-                                      maxLines: 1,
-                                      softWrap: false,
-                                      overflow: TextOverflow.visible,
-                                      style: TextStyle(
-                                        color: AppColors.textSecondary,
-                                        fontSize: 10.rx(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                        fontWeight: FontWeight.w600,
-                                        shadows: const [
-                                          Shadow(
-                                            color: Colors.black,
-                                            blurRadius: 4,
-                                          ),
-                                        ],
                                       ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -443,76 +448,79 @@ class _OrbitalRadarState extends State<OrbitalRadar>
                 }(),
 
                 // 5. Central Node — glowing premium core
-                GestureDetector(
-                  onTap: () {
-                    if (state.isReceiving) {
-                      cubit.stopReceiver();
-                    } else {
-                      if (state.receiveFolder == null) {
-                        CustomSnackBar.show(
-                          context,
-                          message: AppConstants.selectFolderFirst,
-                        );
-                        return;
+                RepaintBoundary(
+                  child: GestureDetector(
+                    onTap: () {
+                      if (state.isReceiving) {
+                        cubit.stopReceiver();
+                      } else {
+                        if (state.receiveFolder == null) {
+                          CustomSnackBar.show(
+                            context,
+                            message: AppConstants.selectFolderFirst,
+                          );
+                          return;
+                        }
+                        cubit.startReceiver();
                       }
-                      cubit.startReceiver();
-                    }
-                  },
-                  child: AnimatedBuilder(
-                    animation: _pulseController,
-                    builder: (context, child) {
-                      final glowIntensity = state.isReceiving
-                          ? 60 + (_pulseController.value * 30).toInt()
-                          : 10;
-                      return AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        width: (radarSize * 0.28).rx(isDesktop),
-                        height: (radarSize * 0.28).rx(isDesktop),
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: LinearGradient(
-                            colors: state.isReceiving
-                                ? [
-                                    AppColors.primary.withAlpha(20),
-                                    AppColors.primary.withAlpha(8),
-                                  ]
-                                : [
-                                    Colors.white.withAlpha(8),
-                                    Colors.white.withAlpha(3),
-                                  ],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: state.isReceiving
-                                  ? AppColors.primary.withAlpha(glowIntensity)
-                                  : AppColors.primary.withAlpha(10),
-                              blurRadius: state.isReceiving ? 30 : 10,
-                              spreadRadius: state.isReceiving ? 3 : 0,
-                            ),
-                          ],
-                          border: Border.all(
-                            color: state.isReceiving
-                                ? AppColors.primary.withAlpha(180)
-                                : Colors.white.withAlpha(20),
-                            width: 1.5,
-                          ),
-                        ),
-                        child: Center(
-                          child: SleekDeviceIcon(
-                            isLaptop:
-                                Platform.isWindows ||
-                                Platform.isMacOS ||
-                                Platform.isLinux,
-                            color: state.isReceiving
-                                ? AppColors.primary
-                                : AppColors.textMuted,
-                            size: (radarSize * 0.1).rx(isDesktop),
-                          ),
-                        ),
-                      );
                     },
+                    child: AnimatedBuilder(
+                      animation: _pulseController,
+                      builder: (context, child) {
+                        final glowIntensity = state.isReceiving
+                            ? 60 + (_pulseController.value * 30).toInt()
+                            : 10;
+                        return AnimatedContainer(
+                          duration: const Duration(milliseconds: 300),
+                          width: (radarSize * 0.28).rx(isDesktop),
+                          height: (radarSize * 0.28).rx(isDesktop),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: LinearGradient(
+                              colors: state.isReceiving
+                                  ? [
+                                      AppColors.primary.withAlpha(20),
+                                      AppColors.primary.withAlpha(8),
+                                    ]
+                                  : [
+                                      Colors.white.withAlpha(8),
+                                      Colors.white.withAlpha(3),
+                                    ],
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: state.isReceiving
+                                    ? AppColors.primary.withAlpha(glowIntensity)
+                                    : AppColors.primary.withAlpha(10),
+                                blurRadius: state.isReceiving ? 30 : 10,
+                                spreadRadius: state.isReceiving ? 3 : 0,
+                              ),
+                            ],
+                            border: Border.all(
+                              color: state.isReceiving
+                                  ? AppColors.primary.withAlpha(180)
+                                  : Colors.white.withAlpha(20),
+                              width: 1.5,
+                            ),
+                          ),
+                          child: child,
+                        );
+                      },
+                      child: Center(
+                        child: SleekDeviceIcon(
+                          isLaptop:
+                              Platform.isWindows ||
+                              Platform.isMacOS ||
+                              Platform.isLinux,
+                          color: state.isReceiving
+                              ? AppColors.primary
+                              : AppColors.textMuted,
+                          size: (radarSize * 0.1).rx(isDesktop),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -571,6 +579,7 @@ class _OrbitalRadarState extends State<OrbitalRadar>
 
 class RadarSweepPainter extends CustomPainter {
   final double angle;
+  final Animation<double>? rotation;
   final bool isScanning;
   final Color color;
   final double scale;
@@ -581,16 +590,21 @@ class RadarSweepPainter extends CustomPainter {
   final Paint _sweepPaint = Paint()..style = PaintingStyle.fill;
   final Paint _sweepLinePaint = Paint()..strokeWidth = 1.0..style = PaintingStyle.stroke;
   final Paint _trailPaint = Paint()..style = PaintingStyle.fill;
+  double? _cachedSweepRadius;
+  Color? _cachedSweepColor;
 
   RadarSweepPainter({
-    required this.angle,
+    this.angle = 0.0,
+    this.rotation,
     required this.isScanning,
     required this.color,
     required this.scale,
-  });
+  }) : super(repaint: rotation);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final double activeAngle =
+        rotation != null ? rotation!.value * 2.0 * math.pi : angle;
     final center = Offset(size.width / 2, size.height / 2);
     final maxRadius = size.width / 2;
 
@@ -631,27 +645,34 @@ class RadarSweepPainter extends CustomPainter {
       }
     }
 
-    // Sweeping sector
+    // Sweeping sector — cache SweepGradient shader and rotate canvas cleanly
     if (isScanning) {
-      final rect = Rect.fromCircle(center: center, radius: r4);
-      _sweepPaint.shader = SweepGradient(
-        colors: [color.withAlpha(0), color.withAlpha(14)],
-        stops: const [0.75, 1.0],
-        transform: GradientRotation(angle),
-      ).createShader(rect);
+      if (_cachedSweepRadius != r4 || _cachedSweepColor != color) {
+        _cachedSweepRadius = r4;
+        _cachedSweepColor = color;
+        final rect = Rect.fromCircle(center: Offset.zero, radius: r4);
+        _sweepPaint.shader = SweepGradient(
+          colors: [color.withAlpha(0), color.withAlpha(14)],
+          stops: const [0.75, 1.0],
+        ).createShader(rect);
+      }
 
-      canvas.drawCircle(center, r4, _sweepPaint);
+      canvas.save();
+      canvas.translate(center.dx, center.dy);
+      canvas.rotate(activeAngle);
+      canvas.drawCircle(Offset.zero, r4, _sweepPaint);
+      canvas.restore();
 
       // Leading edge line with glow
       _sweepLinePaint.color = color.withAlpha(50);
 
-      final double endX = center.dx + r4 * math.cos(angle);
-      final double endY = center.dy + r4 * math.sin(angle);
+      final double endX = center.dx + r4 * math.cos(activeAngle);
+      final double endY = center.dy + r4 * math.sin(activeAngle);
       canvas.drawLine(center, Offset(endX, endY), _sweepLinePaint);
 
       // Particle trail behind sweep line (small dots fading out)
       for (int i = 1; i <= 5; i++) {
-        final trailAngle = angle - (i * 0.08);
+        final trailAngle = activeAngle - (i * 0.08);
         final trailR = r4 * (0.3 + i * 0.13);
         final trailAlpha = (30 - i * 5).clamp(0, 255);
         _trailPaint.color = color.withAlpha(trailAlpha);
@@ -670,6 +691,7 @@ class RadarSweepPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant RadarSweepPainter oldDelegate) {
     return oldDelegate.angle != angle ||
+        oldDelegate.rotation != rotation ||
         oldDelegate.isScanning != isScanning ||
         oldDelegate.color != color ||
         oldDelegate.scale != scale;
