@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../cubits/transfer_cubit.dart';
 import '../../../cubits/transfer_state.dart';
@@ -173,6 +173,9 @@ class _TransferProgressViewState extends State<TransferProgressView> {
               previous.isTransferring != current.isTransferring ||
               previous.isReceiving != current.isReceiving ||
               previous.isReceivingActive != current.isReceivingActive ||
+              previous.isDirectLinkConnecting !=
+                  current.isDirectLinkConnecting ||
+              previous.directLinkStatus != current.directLinkStatus ||
               previous.isLastTransferIncoming !=
                   current.isLastTransferIncoming ||
               previous.showProgressView != current.showProgressView;
@@ -212,11 +215,27 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                       final double headerWidth = constraints.maxWidth.isFinite
                           ? constraints.maxWidth
                           : MediaQuery.sizeOf(context).width;
+                      final bool showDirectSetupStatus =
+                          !isDone &&
+                          !isFailed &&
+                          state.isDirectLinkConnecting &&
+                          state.directLinkStatus != null &&
+                          state.directLinkStatus!.trim().isNotEmpty &&
+                          (model.phase == TransferPhase.idle ||
+                              (model.phase == TransferPhase.analyzing &&
+                                  model.analyzeCount == null) ||
+                              (model.phase == TransferPhase.waitingAuth &&
+                                  !model.status.contains(' to accept')));
+                      final String displayStatus = showDirectSetupStatus
+                          ? state.directLinkStatus!
+                          : (model.status.isEmpty
+                                ? "Ready & Waiting"
+                                : model.status);
                       return Container(
                         width: headerWidth,
                         alignment: Alignment.center,
                         child: Text(
-                          model.status.isEmpty ? "Ready & Waiting" : model.status,
+                          displayStatus,
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: _getStatusColor(

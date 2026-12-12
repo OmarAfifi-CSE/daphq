@@ -7,7 +7,6 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:device_info_plus/device_info_plus.dart';
-import 'package:window_manager/window_manager.dart';
 
 import '../controllers/sender_controller.dart';
 import '../controllers/receiver_controller.dart';
@@ -26,6 +25,8 @@ import '../security/device_identity_service.dart';
 import '../security/trusted_devices_service.dart';
 import 'transfer_state.dart';
 import '../core/app_constants.dart';
+import '../core/desktop_window_helper.dart';
+import '../core/picked_directory_resolver.dart';
 import 'package:flutter/services.dart';
 import '../services/native_share_service.dart';
 import '../main.dart';
@@ -88,6 +89,7 @@ class TransferCubit extends Cubit<TransferState> {
   String? _pendingHostReadyExpectedFpPrefix;
   bool _activeHostedDirectSession = false;
   bool _isStartingHostedDirect = false;
+  bool _isDirectTransferActive = false;
   Timer? _hostedDirectWatchdogTimer;
   String? _activeDirectRouteLabel;
   int? _activeDirectFrequencyMhz;
@@ -430,6 +432,18 @@ class TransferCubit extends Cubit<TransferState> {
     }
   }
 
+  bool get _hasActiveDirectNetworkTransition =>
+      _isDirectTransferActive ||
+      _activeHostedDirectSession ||
+      _isStartingHostedDirect ||
+      _isHandlingIncomingDirect;
+
+  void _syncDirectTransientSuppression() {
+    discoveryService.setTransientStatusSuppressed(
+      _hasActiveDirectNetworkTransition,
+    );
+  }
+
   bool get _isBusyForIncomingDirect =>
       isClosed ||
       state.isTransferring ||
@@ -500,6 +514,7 @@ class TransferCubit extends Cubit<TransferState> {
             frequencyMhz: req.frequencyMhz,
             reverseToken: req.reverseToken,
           ),
+          cameFromLan: true,
         ),
       );
       return <String, dynamic>{'ok': true};
@@ -508,6 +523,7 @@ class TransferCubit extends Cubit<TransferState> {
     if (req.action == 'startHostAndWait') {
       _isStartingHostedDirect = true;
       _hostedDirectWatchdogTimer?.cancel();
+      _syncDirectTransientSuppression();
       try {
         if (!state.isReceiving) {
           await startReceiver();
@@ -569,13 +585,17 @@ class TransferCubit extends Cubit<TransferState> {
         return <String, dynamic>{'ok': false, 'error': e.toString()};
       } finally {
         _isStartingHostedDirect = false;
+        _syncDirectTransientSuppression();
       }
     }
 
     return <String, dynamic>{'ok': false, 'error': 'unknownAction'};
   }
 
-  Future<void> _handleIncomingJoinHost(DirectGattLinkRequestEvent event) async {
+  Future<void> _handleIncomingJoinHost(
+    DirectGattLinkRequestEvent event, {
+    bool cameFromLan = false,
+  }) async {
     if (state.receiveFolder == null || event.ssid == null || event.psk == null) {
       return;
     }
@@ -584,6 +604,7 @@ class TransferCubit extends Cubit<TransferState> {
     }
     _isHandlingIncomingDirect = true;
     bool keepDirectSession = false;
+    _syncDirectTransientSuppression();
     try {
       final trust = await _validateIncomingDirectTrust(
         event.peerId,
@@ -611,7 +632,12 @@ class TransferCubit extends Cubit<TransferState> {
         expectedGatewayIp: event.hostIp,
       );
       if (conn == null) {
-        if (event.useReverseConnect) {
+        // If the sender is reachable on LAN, it transparently falls back to
+        // Router LAN TLS — do not flash a false error snackbar before arrival.
+        final bool peerHasLan =
+            cameFromLan ||
+            (_peerRegistry.getByPeerId(event.peerId)?.hasLan ?? false);
+        if (event.useReverseConnect && !peerHasLan) {
           _safeEmit(
             state.copyWith(
               errorMessage:
@@ -661,7 +687,7 @@ class TransferCubit extends Cubit<TransferState> {
         ),
         onRequestAuthV2: _authorizeIncomingTransfer,
         onAuthDismissed: _handleAuthDismissed,
-        onDone: _handleReceiverTransferDone,
+        onDone: () => _handleReceiverTransferDone(isServerExit: false),
       );
     } catch (_) {
     } finally {
@@ -671,6 +697,7 @@ class TransferCubit extends Cubit<TransferState> {
         _activeDirectFrequencyMhz = null;
         await _directBridge.stopDirectSession();
       }
+      _syncDirectTransientSuppression();
       _safeEmit(
         state.copyWith(
           isDirectLinkConnecting: false,
@@ -742,13 +769,14 @@ class TransferCubit extends Cubit<TransferState> {
         onAuthDismissed: _handleAuthDismissed,
         onUpdate: _handleReceiverModelUpdate,
         onRequestAuthV2: _authorizeIncomingTransfer,
-        onDone: _handleReceiverTransferDone,
+        onDone: () => _handleReceiverTransferDone(isServerExit: false),
       );
     } catch (_) {
       await _stopHostedDirectSession();
     } finally {
       if (!_activeHostedDirectSession) {
         await _directBridge.stopDirectSession();
+        _syncDirectTransientSuppression();
       }
     }
   }
@@ -756,11 +784,14 @@ class TransferCubit extends Cubit<TransferState> {
   Future<void> _stopHostedDirectSession() async {
     _hostedDirectWatchdogTimer?.cancel();
     _hostedDirectWatchdogTimer = null;
-    if (!_activeHostedDirectSession) return;
+    if (!_activeHostedDirectSession) {
+      return;
+    }
     _activeHostedDirectSession = false;
     _activeDirectRouteLabel = null;
     _activeDirectFrequencyMhz = null;
     await _directBridge.stopDirectSession();
+    _syncDirectTransientSuppression();
   }
 
   Future<void> _handleIncomingStartHostRequest(
@@ -788,6 +819,7 @@ class TransferCubit extends Cubit<TransferState> {
 
     _isStartingHostedDirect = true;
     _hostedDirectWatchdogTimer?.cancel();
+    _syncDirectTransientSuppression();
     try {
       if (!state.isReceiving) {
         await startReceiver();
@@ -796,7 +828,9 @@ class TransferCubit extends Cubit<TransferState> {
         prefer5Ghz: true,
         stableTag: _stableDirectSsidTag,
       );
-      if (hostInfo == null) return;
+      if (hostInfo == null) {
+        return;
+      }
       _activeHostedDirectSession = true;
       _setActiveDirectFrequency(hostInfo.frequencyMhz);
 
@@ -849,6 +883,7 @@ class TransferCubit extends Cubit<TransferState> {
       await _stopHostedDirectSession();
     } finally {
       _isStartingHostedDirect = false;
+      _syncDirectTransientSuppression();
     }
   }
 
@@ -865,13 +900,27 @@ class TransferCubit extends Cubit<TransferState> {
           resultList.every((r) => r == ConnectivityResult.none);
 
       if (isDisconnected) {
-        if (state.isTransferring && !state.isDirectLinkConnecting) {
-          cancelSending(reason: "No network connection. Transfer cancelled.");
+        if (state.isTransferring &&
+            !state.isDirectLinkConnecting &&
+            !_isDirectTransferActive &&
+            state.model.phase != TransferPhase.done) {
+          // Verify no usable local IPv4 interface remains before aborting
+          // (local-only Hotspots / Direct Wi-Fi often report ConnectivityResult.none).
+          final hasLocalNet = await DiscoveryService.hasActiveLocalNetwork();
+          if (!hasLocalNet &&
+              !isClosed &&
+              state.isTransferring &&
+              !state.isDirectLinkConnecting &&
+              !_isDirectTransferActive &&
+              state.model.phase != TransferPhase.done) {
+            cancelSending(reason: "No network connection. Transfer cancelled.");
+          }
         }
       }
 
       // If receiver was active (but not mid-transfer or negotiating/hosting direct link),
-      // restart it to bind to new IP.
+      // avoid tearing down a healthy 0.0.0.0 server on transient Wi-Fi transitions;
+      // only restart when not already bound to anyIPv4.
       if (state.isReceiving &&
           !state.isReceivingActive &&
           !state.isDirectLinkConnecting &&
@@ -880,7 +929,11 @@ class TransferCubit extends Cubit<TransferState> {
           !_isHandlingIncomingDirect &&
           !state.isTransferring &&
           !_isStartingReceiver) {
-        startReceiver();
+        if (_receiver.isListeningOnAnyIpv4) {
+          discoveryService.triggerBroadcast();
+        } else {
+          startReceiver();
+        }
       }
     });
   }
@@ -1309,8 +1362,10 @@ class TransferCubit extends Cubit<TransferState> {
         final bool preserveVisibleOutcome =
             !isBusy &&
             !wasActive &&
-            phase == TransferPhase.idle &&
-            (state.isTransferring || state.showProgressView);
+            (state.isTransferring ||
+                (state.showProgressView &&
+                    (phase == TransferPhase.idle ||
+                        state.model.phase == TransferPhase.done)));
         if (preserveVisibleOutcome) {
           return;
         }
@@ -1388,14 +1443,7 @@ class TransferCubit extends Cubit<TransferState> {
 
     try {
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-        windowManager.isMinimized().then((isMinimized) async {
-          if (isMinimized) await windowManager.restore();
-          await windowManager.setAlwaysOnTop(true);
-          await windowManager.show();
-          await windowManager.focus();
-          await Future.delayed(const Duration(milliseconds: 100));
-          await windowManager.setAlwaysOnTop(false);
-        }).catchError((_) {});
+        unawaited(DesktopWindowHelper.bringToFront());
       } else if (Platform.isAndroid) {
         FlutterForegroundTask.wakeUpScreen();
         FlutterForegroundTask.launchApp();
@@ -1429,33 +1477,43 @@ class TransferCubit extends Cubit<TransferState> {
     return completer.future;
   }
 
-  void _handleReceiverTransferDone() {
-    unawaited(_stopHostedDirectSession());
-    final bool failed = _receiver.currentPhase == TransferPhase.failed;
-    if (state.isReceiving && !failed) {
-      if (Platform.isAndroid) {
-        FlutterForegroundTask.updateService(
-          notificationTitle: AppConstants.appName,
-          notificationText: 'Receiver idle...',
-          notificationButtons: [
-            const NotificationButton(
-              id: 'stopReceivingButton',
-              text: 'Stop Receiving',
-            ),
-          ],
+  void _handleReceiverTransferDone({required bool isServerExit}) {
+    // Serialize behind _receiverUpdateChain so isReceivingActive never flips to
+    // false before a pending TransferPhase.done model update (which awaits
+    // HistoryService persistence) has been emitted to the UI.
+    _receiverUpdateChain = _receiverUpdateChain.then((_) async {
+      if (isClosed) return;
+      unawaited(_stopHostedDirectSession());
+      final bool serverFailed =
+          isServerExit && _receiver.currentPhase == TransferPhase.failed;
+      if (state.isReceiving && !serverFailed) {
+        if (Platform.isAndroid && !state.isTransferring) {
+          FlutterForegroundTask.updateService(
+            notificationTitle: AppConstants.appName,
+            notificationText: 'Receiver idle...',
+            notificationButtons: [
+              const NotificationButton(
+                id: 'stopReceivingButton',
+                text: 'Stop Receiving',
+              ),
+            ],
+          );
+        }
+      } else if (serverFailed) {
+        if (!state.isTransferring) {
+          _stopForegroundService();
+        }
+      }
+
+      if (state.isReceivingActive || (serverFailed && state.isReceiving)) {
+        _safeEmit(
+          state.copyWith(
+            isReceiving: serverFailed ? false : state.isReceiving,
+            isReceivingActive: false,
+          ),
         );
       }
-    } else if (failed) {
-      _stopForegroundService();
-    }
-
-    // Ensure UI reflects that receiver is no longer active
-    _safeEmit(
-      state.copyWith(
-        isReceiving: failed ? false : state.isReceiving,
-        isReceivingActive: false,
-      ),
-    );
+    }).catchError((_) {});
   }
 
   Future<void> startReceiver() async {
@@ -1479,16 +1537,18 @@ class TransferCubit extends Cubit<TransferState> {
       }
       if (isClosed || myRxToken != _receiverSessionSeq) return;
 
-      _safeEmit(state.copyWith(isReceiving: true, isTransferring: false));
+      _safeEmit(state.copyWith(isReceiving: true));
       discoveryService.triggerBroadcast(); // Signal other devices immediately
-      await _startForegroundService(
-        AppConstants.appName,
-        "Waiting for incoming files...",
-        button: const NotificationButton(
-          id: 'stopReceivingButton',
-          text: 'Stop Receiving',
-        ),
-      );
+      if (!state.isTransferring) {
+        await _startForegroundService(
+          AppConstants.appName,
+          "Waiting for incoming files...",
+          button: const NotificationButton(
+            id: 'stopReceivingButton',
+            text: 'Stop Receiving',
+          ),
+        );
+      }
       if (isClosed || myRxToken != _receiverSessionSeq) return;
 
       unawaited(
@@ -1535,7 +1595,7 @@ class TransferCubit extends Cubit<TransferState> {
               onPeerReportedFrequency: _setActiveDirectFrequency,
               onDone: () {
                 if (myRxToken != _receiverSessionSeq || isClosed) return;
-                _handleReceiverTransferDone();
+                _handleReceiverTransferDone(isServerExit: true);
               },
             )
             .catchError((_) {
@@ -1712,9 +1772,7 @@ class TransferCubit extends Cubit<TransferState> {
       _safeEmit(state.copyWith(errorMessage: "Error picking files: $e"));
     } finally {
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-        try {
-          await windowManager.focus();
-        } catch (_) {}
+        await DesktopWindowHelper.focus();
       }
       _safeEmit(state.copyWith(isAddingFiles: false));
     }
@@ -1723,7 +1781,8 @@ class TransferCubit extends Cubit<TransferState> {
   Future<void> pickFolder() async {
     _safeEmit(state.copyWith(isAddingFiles: true));
     try {
-      final path = await FilePicker.getDirectoryPath();
+      final uri = await FilePicker.pickDirectory();
+      final path = resolvePickedDirectoryPath(uri);
       if (path != null) {
         await addSelectedPaths([path]);
       }
@@ -1731,9 +1790,7 @@ class TransferCubit extends Cubit<TransferState> {
       _safeEmit(state.copyWith(errorMessage: "Error picking folder: $e"));
     } finally {
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-        try {
-          await windowManager.focus();
-        } catch (_) {}
+        await DesktopWindowHelper.focus();
       }
       _safeEmit(state.copyWith(isAddingFiles: false));
     }
@@ -1848,6 +1905,11 @@ class TransferCubit extends Cubit<TransferState> {
         isTransferring: true,
         isLastTransferIncoming: false,
         showProgressView: true,
+        clearFeedback: true,
+        model: TransferModel(
+          status: 'Preparing transfer...',
+          phase: TransferPhase.analyzing,
+        ),
       ),
     );
 
@@ -1931,6 +1993,9 @@ class TransferCubit extends Cubit<TransferState> {
       if (plan.strategy == LinkExecutionStrategy.lanTriggeredDirectP2p ||
           plan.strategy == LinkExecutionStrategy.bleTriggeredDirectP2p) {
         directSessionStarted = true;
+        _isDirectTransferActive = true;
+        _syncDirectTransientSuppression();
+        final String? initialLanIp = peer.lanIp;
         bool peerResponded = false;
         bool switchedWifi = false;
         bool remoteDirectSignaled = false;
@@ -1948,14 +2013,15 @@ class TransferCubit extends Cubit<TransferState> {
               if (model.phase == TransferPhase.sending ||
                   model.phase == TransferPhase.finalizing ||
                   model.phase == TransferPhase.done ||
-                  model.phase == TransferPhase.cancelled ||
                   (model.phase == TransferPhase.waitingAuth &&
                       model.status.contains(' to accept'))) {
                 peerResponded = true;
               }
-              if (model.phase == TransferPhase.failed &&
+              if ((model.phase == TransferPhase.failed ||
+                      model.phase == TransferPhase.cancelled) &&
                   !peerResponded &&
-                  peer.hasLan &&
+                  mySendToken == _sendSessionToken &&
+                  (peer.hasLan || initialLanIp != null) &&
                   !model.status.startsWith('Security Alert:')) {
                 return;
               }
@@ -1971,12 +2037,17 @@ class TransferCubit extends Cubit<TransferState> {
               errText.contains('Security Alert') ||
               errText.toLowerCase().contains('mismatch') ||
               errText.toLowerCase().contains('rejected');
-          final bool cancelled = mySendToken != _sendSessionToken ||
-              (directError is TransferSendException &&
-                  directError.phase == TransferPhase.cancelled) ||
-              state.model.phase == TransferPhase.cancelled;
+          final bool userCancelled = mySendToken != _sendSessionToken;
+          final bool rejectedOrCancelledAfterResponse =
+              peerResponded &&
+              ((directError is TransferSendException &&
+                      directError.phase == TransferPhase.cancelled) ||
+                  state.model.phase == TransferPhase.cancelled);
+          final bool cancelled =
+              userCancelled || rejectedOrCancelledAfterResponse;
+          final bool hasLanFallback = peer.hasLan || initialLanIp != null;
 
-          if (peerResponded || cancelled || securityBlocked || !peer.hasLan) {
+          if (peerResponded || cancelled || securityBlocked || !hasLanFallback) {
             rethrow;
           }
 
@@ -1986,21 +2057,38 @@ class TransferCubit extends Cubit<TransferState> {
           _activeDirectFrequencyMhz = null;
           await _directBridge.stopDirectSession();
           directSessionStarted = false;
+          _isDirectTransferActive = false;
+          _syncDirectTransientSuppression();
           if (mySendToken != _sendSessionToken || isClosed) return;
 
           _safeEmit(
             state.copyWith(
-              isDirectLinkConnecting: false,
+              isDirectLinkConnecting: true,
               directLinkStatus: 'Switching to Wi-Fi network...',
+              model: TransferModel(
+                status: 'Switching to Wi-Fi network...',
+                fileName: state.model.fileName,
+                phase: TransferPhase.waitingAuth,
+              ),
             ),
           );
 
-          peer = _peerRegistry.getByPeerId(peer.peerId) ?? peer;
+          final latestBeforeProbe = _peerRegistry.getByPeerId(peer.peerId);
+          if (latestBeforeProbe != null && latestBeforeProbe.hasLan) {
+            peer = latestBeforeProbe;
+          }
           if (switchedWifi) {
             for (var attempt = 0; attempt < 6; attempt++) {
               if (mySendToken != _sendSessionToken || isClosed) return;
-              peer = _peerRegistry.getByPeerId(peer.peerId) ?? peer;
-              if (await _probeLanHealthy(peer.lanIp!, peer.port)) break;
+              final latestPeer = _peerRegistry.getByPeerId(peer.peerId);
+              if (latestPeer != null && latestPeer.hasLan) {
+                peer = latestPeer;
+              }
+              final probeIp = peer.lanIp ?? initialLanIp;
+              if (probeIp != null &&
+                  await _probeLanHealthy(probeIp, peer.port)) {
+                break;
+              }
               await Future<void>.delayed(const Duration(milliseconds: 400));
             }
           }
@@ -2010,13 +2098,25 @@ class TransferCubit extends Cubit<TransferState> {
               peer: peer,
               identity: identity,
               localCaps: localCaps,
+              fallbackLanIp: initialLanIp,
             );
           }
 
+          _safeEmit(
+            state.copyWith(
+              isDirectLinkConnecting: false,
+              clearDirectLinkStatus: true,
+            ),
+          );
+
+          final fallbackIp = peer.lanIp ?? initialLanIp;
           final fallbackLabel =
-              SmartLinkEvaluator.isDirectHotspotOrP2pSubnetIp(peer.lanIp)
+              SmartLinkEvaluator.isDirectHotspotOrP2pSubnetIp(fallbackIp)
               ? 'Direct Hotspot'
               : 'Wi-Fi Network';
+          if (peer.lanIp == null && initialLanIp != null) {
+            peer = peer.copyWith(lanIp: () => initialLanIp);
+          }
           await sendViaLan(fallbackLabel);
         }
       } else {
@@ -2129,12 +2229,14 @@ class TransferCubit extends Cubit<TransferState> {
         );
       }
     } finally {
-      _activeDirectRouteLabel = null;
-      await _syncTransferIsolation(sending: false);
-      if (directSessionStarted && mySendToken == _sendSessionToken) {
-        await _directBridge.stopDirectSession();
-      }
       if (mySendToken == _sendSessionToken) {
+        _activeDirectRouteLabel = null;
+        _isDirectTransferActive = false;
+        await _syncTransferIsolation(sending: false);
+        if (directSessionStarted) {
+          await _directBridge.stopDirectSession();
+        }
+        _syncDirectTransientSuppression();
         _safeEmit(
           state.copyWith(
             isDirectLinkConnecting: false,
@@ -2191,13 +2293,15 @@ class TransferCubit extends Cubit<TransferState> {
     required UnifiedPeer peer,
     required DeviceIdentity identity,
     required LocalRadioCapabilities localCaps,
+    String? fallbackLanIp,
   }) async {
     final reqId = generateTransferSessionId();
     bool sent = false;
-    if (peer.hasLan) {
+    final String? lanIp = peer.lanIp ?? fallbackLanIp;
+    if (lanIp != null && lanIp.isNotEmpty) {
       try {
         await _directControlSender(
-          host: peer.lanIp!,
+          host: lanIp,
           port: peer.port,
           localIdentity: identity,
           localDeviceName: state.deviceName,
@@ -2406,8 +2510,8 @@ class TransferCubit extends Cubit<TransferState> {
 
           if (!signaled) {
             if (useReverseConnect) {
-              _sender.cancel(
-                reason: 'Could not signal Direct 5GHz link to ${peer.name}.',
+              _sender.failReverseSetup(
+                'Could not signal Direct 5GHz link to ${peer.name}.',
               );
             }
             return false;
@@ -2419,31 +2523,29 @@ class TransferCubit extends Cubit<TransferState> {
             final trusted = await _trustedDevicesService.getDevice(peer.peerId);
             if (trusted != null &&
                 trusted.certFingerprint.trim().toLowerCase() != normalizedFp) {
+              final mismatchError = HandshakeException(
+                'Peer certificate mismatch for ${peer.name}.',
+              );
               if (useReverseConnect) {
-                _sender.cancel(
-                  reason: 'Peer certificate mismatch for ${peer.name}.',
-                );
+                _sender.failReverseSetup(mismatchError);
               } else {
-                throw HandshakeException(
-                  'Peer certificate mismatch for ${peer.name}.',
-                );
+                throw mismatchError;
               }
               return false;
             }
             verifiedFingerprint = normalizedFp;
           }
           return true;
-        } catch (e) {
+        } catch (e, st) {
           if (e is HandshakeException || e is TlsException) {
             if (!useReverseConnect) rethrow;
-            _sender.cancel(
-              reason: 'Security Alert: TLS certificate error for ${peer.name}.',
-            );
+            _sender.failReverseSetup(e, st);
             return false;
           }
           if (useReverseConnect) {
-            _sender.cancel(
-              reason: 'Could not signal Direct 5GHz link to ${peer.name}.',
+            _sender.failReverseSetup(
+              'Could not signal Direct 5GHz link to ${peer.name}.',
+              st,
             );
           }
           return false;
@@ -2751,6 +2853,10 @@ class TransferCubit extends Cubit<TransferState> {
           (errStr.contains('direct5gUnsupported') ||
               errStr.contains('directHostFailed'))) {
         _peersLackingDirect5gHost.add(peer.peerId);
+        if (localCaps.localPlatform == PeerPlatform.android &&
+            peer.platform == PeerPlatform.windows) {
+          useReverseConnect = true;
+        }
         await runLocalHostDirectTransfer(allowFallbackToPeer: false);
         return;
       }
@@ -2833,7 +2939,9 @@ class TransferCubit extends Cubit<TransferState> {
     _pendingHostReadyExpectedFpPrefix = null;
     _activeDirectRouteLabel = null;
     _activeDirectFrequencyMhz = null;
+    _isDirectTransferActive = false;
     _directBridge.stopDirectSession();
+    discoveryService.setTransientStatusSuppressed(false);
     unawaited(_syncTransferIsolation(sending: false));
     _safeEmit(
       state.copyWith(
@@ -3000,10 +3108,13 @@ class TransferCubit extends Cubit<TransferState> {
   }) async {
     for (int attempt = 0; attempt < maxAttempts; attempt++) {
       final latestPeer = _peerRegistry.getByPeerId(peer.peerId);
-      final targetIp =
+      final String? targetIp =
           (latestPeer?.lanIp != null && latestPeer!.lanIp!.isNotEmpty)
-              ? latestPeer.lanIp!
-              : peer.lanIp!;
+              ? latestPeer.lanIp
+              : peer.lanIp;
+      if (targetIp == null || targetIp.isEmpty) {
+        throw const SocketException('Peer LAN IP is unavailable');
+      }
       final targetPort = latestPeer?.port ?? peer.port;
       try {
         return await send(targetIp, targetPort);

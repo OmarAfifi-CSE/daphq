@@ -6,6 +6,7 @@ import 'package:daphq/controllers/receiver_controller.dart';
 import 'package:daphq/controllers/sender_controller.dart';
 import 'package:daphq/controllers/v2_protocol_framing.dart';
 import 'package:daphq/cubits/transfer_cubit.dart';
+import 'package:daphq/cubits/transfer_state.dart';
 import 'package:daphq/fabric/ble_beacon_codec.dart';
 import 'package:daphq/fabric/direct_native_bridge.dart';
 import 'package:daphq/fabric/peer_models.dart';
@@ -2364,5 +2365,414 @@ void main() {
     expect(cubit.state.showProgressView, isTrue);
     expect(cubit.state.model.phase, TransferPhase.done);
     expect(cubit.state.model.status, 'Transfer Complete');
+  });
+
+  test('serializes receiver onDone behind pending TransferPhase.done update (no red flash after completion)', () async {
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinReceiver');
+    await cubit.startReceiver();
+
+    final emitted = <TransferState>[];
+    final sub = cubit.stream.listen(emitted.add);
+    addTearDown(sub.cancel);
+
+    fakeReceiver.lastReceivedMetadata = <String, dynamic>{
+      'files': [
+        {'path': 'photo.jpg', 'size': 2 * 1024 * 1024},
+      ],
+    };
+
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving from Pixel...',
+        fileName: 'photo.jpg',
+        progress: 0.5,
+        totalSize: 2.0,
+        transferred: 1.0,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Finishing up...',
+        fileName: 'photo.jpg',
+        progress: 1.0,
+        totalSize: 2.0,
+        transferred: 2.0,
+        phase: TransferPhase.finalizing,
+      ),
+    );
+    // Simulate ReceiverController emitting done immediately followed by onDone
+    // while _handleReceiverModelUpdate is still awaiting HistoryService persistence.
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Complete!',
+        fileName: 'photo.jpg',
+        progress: 1.0,
+        totalSize: 2.0,
+        transferred: 2.0,
+        phase: TransferPhase.done,
+      ),
+    );
+    fakeReceiver.capturedOnDone?.call();
+
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+
+    final hadTornFinalizingState = emitted.any(
+      (s) => s.model.phase == TransferPhase.finalizing && !s.isReceivingActive,
+    );
+    expect(
+      hadTornFinalizingState,
+      isFalse,
+      reason: 'isReceivingActive must never flip false before TransferPhase.done lands',
+    );
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(cubit.state.isReceivingActive, isFalse);
+    expect(cubit.state.showProgressView, isTrue);
+  });
+
+  test('resets stale failed model immediately when starting a new send (no error flash before sending)', () async {
+    final sampleFile = File('${tempDir.path}/retry_clean.txt');
+    await sampleFile.writeAsString('clean-start');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: false,
+      localPlatform: PeerPlatform.android,
+    );
+    final lanPeer = UnifiedPeer(
+      peerId: 'lan-retry-peer',
+      name: 'LanPC',
+      platform: PeerPlatform.windows,
+      lanIp: '192.168.1.88',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: false,
+        directClientCapable: false,
+        multiStreamSupported: true,
+        platform: PeerPlatform.windows,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'PixelTx');
+
+    // First send fails and leaves TransferPhase.failed on screen.
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      onUpdate(
+        TransferModel(
+          status: 'Connection lost during transfer',
+          phase: TransferPhase.failed,
+        ),
+      );
+      throw const TransferSendException(
+        'Connection lost during transfer',
+        TransferPhase.failed,
+      );
+    };
+    await cubit.sendToPeer(lanPeer, paths: [sampleFile.path]);
+    expect(cubit.state.model.phase, TransferPhase.failed);
+
+    // Second send pauses briefly before first sender callback: UI must NEVER
+    // flash the previous failed model after isTransferring turns true.
+    final secondRunStates = <TransferState>[];
+    final sub = cubit.stream.listen(secondRunStates.add);
+    addTearDown(sub.cancel);
+
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      onUpdate(
+        TransferModel(
+          status: 'Transfer Complete!',
+          progress: 1.0,
+          phase: TransferPhase.done,
+        ),
+      );
+    };
+
+    await cubit.sendToPeer(lanPeer, paths: [sampleFile.path]);
+
+    final firstActiveState = secondRunStates.firstWhere(
+      (s) => s.isTransferring && s.showProgressView,
+    );
+    expect(firstActiveState.model.phase, TransferPhase.analyzing);
+    expect(
+      secondRunStates.any(
+        (s) => s.isTransferring && s.model.phase == TransferPhase.failed,
+      ),
+      isFalse,
+    );
+    expect(cubit.state.model.phase, TransferPhase.done);
+  });
+
+  test('startReceiver during active send does not clobber isTransferring', () async {
+    final sampleFile = File('${tempDir.path}/concurrent_rx.txt');
+    await sampleFile.writeAsString('keep-sending');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: false,
+      localPlatform: PeerPlatform.android,
+    );
+    final lanPeer = UnifiedPeer(
+      peerId: 'lan-concurrent-peer',
+      name: 'LanPC',
+      platform: PeerPlatform.windows,
+      lanIp: '192.168.1.92',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: false,
+        directClientCapable: false,
+        multiStreamSupported: true,
+        platform: PeerPlatform.windows,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'PixelTx');
+
+    final sendStarted = Completer<void>();
+    final releaseSend = Completer<void>();
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      onUpdate(
+        TransferModel(
+          status: 'Sending...',
+          progress: 0.4,
+          phase: TransferPhase.sending,
+        ),
+      );
+      if (!sendStarted.isCompleted) sendStarted.complete();
+      await releaseSend.future;
+      onUpdate(
+        TransferModel(
+          status: 'Transfer Complete!',
+          progress: 1.0,
+          phase: TransferPhase.done,
+        ),
+      );
+    };
+
+    final sendFuture = cubit.sendToPeer(lanPeer, paths: [sampleFile.path]);
+    await sendStarted.future;
+
+    await cubit.startReceiver();
+    expect(cubit.state.isTransferring, isTrue);
+    expect(cubit.state.isReceiving, isTrue);
+
+    releaseSend.complete();
+    await sendFuture;
+    expect(cubit.state.model.phase, TransferPhase.done);
+  });
+
+  test('incoming LAN joinHost failure suppresses error snackbar and keeps receiver running', () async {
+    fakeBridge.clientToReturn = null;
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinRx');
+    await cubit.startReceiver();
+
+    final errors = <String>[];
+    final sub = cubit.stream.listen((s) {
+      if (s.errorMessage != null) errors.add(s.errorMessage!);
+    });
+    addTearDown(sub.cancel);
+
+    final handler = fakeReceiver.capturedDirectControl!;
+    final resp = await handler(
+      const DirectControlRequest(
+        requestId: 'req-join-fail',
+        senderIp: '192.168.1.50',
+        senderPeerId: 'android-tx-peer',
+        senderDeviceName: 'Pixel 9',
+        action: 'joinHost',
+        ssid: 'DIRECT-DQ-PIXEL',
+        psk: 'secretpass',
+        hostIp: '192.168.49.1',
+        port: 45678,
+        useReverseConnect: true,
+        isIdentityVerified: true,
+      ),
+    );
+    expect(resp['ok'], isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+
+    expect(
+      errors,
+      isEmpty,
+      reason: 'LAN-originated joinHost failure must not flash an error snackbar before LAN fallback arrives',
+    );
+    expect(cubit.state.isReceiving, isTrue);
+    expect(cubit.state.isDirectLinkConnecting, isFalse);
+  });
+
+  test('Direct to LAN fallback succeeds without null error even if PeerRegistry drops lanIp mid-switch', () async {
+    final sampleFile = File('${tempDir.path}/fallback_drop_lan.txt');
+    await sampleFile.writeAsString('fallback-payload');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: false,
+      localPlatform: PeerPlatform.android,
+    );
+    fakeBridge.clientToReturn = null;
+
+    final winPeer = UnifiedPeer(
+      peerId: 'win-peer-drop-lan',
+      name: 'Omar-PC',
+      platform: PeerPlatform.windows,
+      lanIp: '192.168.1.99',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.windows,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 22),
+      }) async =>
+          <String, dynamic>{
+            'ok': true,
+            'ssid': 'DIRECT-DQ-WIN',
+            'psk': 'winpass123',
+            'hostIp': '192.168.137.1',
+            'port': 62004,
+            'frequencyMhz': 5200,
+          },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'OnePlus');
+
+    final errors = <String>[];
+    final failedFlashes = <TransferPhase>[];
+    final sub = cubit.stream.listen((s) {
+      if (s.errorMessage != null) errors.add(s.errorMessage!);
+      if (s.model.phase == TransferPhase.failed) {
+        failedFlashes.add(s.model.phase);
+      }
+    });
+    addTearDown(sub.cancel);
+
+    await cubit.sendToPeer(winPeer, paths: [sampleFile.path]);
+
+    expect(fakeSender.lastTargetIp, '192.168.1.99');
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(errors, isEmpty);
+    expect(failedFlashes, isEmpty);
+  });
+
+  test('Windows to Android fallback from peer-host direct5gUnsupported flips cleanly to local host without error flash', () async {
+    final sampleFile = File('${tempDir.path}/flip_local_host.txt');
+    await sampleFile.writeAsString('local-host-flip');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-WIN5G',
+      psk: 'win5gsecret',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+    fakeBridge.hostClientsToReturn = const ['192.168.137.55'];
+
+    final androidPeer = UnifiedPeer(
+      peerId: 'android-peer-no5g-flip',
+      name: 'Pixel 9 Pro',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.73',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final actions = <String>[];
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 22),
+      }) async {
+        actions.add(action);
+        if (action == 'startHostAndWait') {
+          return <String, dynamic>{
+            'ok': false,
+            'error': 'direct5gUnsupported',
+          };
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'Omar-Laptop');
+
+    final errors = <String>[];
+    final sub = cubit.stream.listen((s) {
+      if (s.errorMessage != null) errors.add(s.errorMessage!);
+    });
+    addTearDown(sub.cancel);
+
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
+
+    expect(actions, equals(['startHostAndWait', 'joinHost']));
+    expect(fakeBridge.startDirectHostCalls, 1);
+    expect(fakeSender.lastTargetIp, '192.168.137.55');
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(errors, isEmpty);
   });
 }

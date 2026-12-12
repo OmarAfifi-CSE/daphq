@@ -1,11 +1,13 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:daphq/core/app_colors.dart';
+import 'package:daphq/core/desktop_window_helper.dart';
+import 'package:daphq/core/picked_directory_resolver.dart';
 import 'package:daphq/cubits/transfer_cubit.dart';
 import 'package:daphq/cubits/transfer_state.dart';
 import 'package:daphq/fabric/peer_models.dart';
@@ -14,6 +16,7 @@ import 'package:daphq/models/discovery_model.dart';
 import 'package:daphq/models/transfer_model.dart';
 import 'package:daphq/security/trusted_devices_service.dart';
 import 'package:daphq/services/history_service.dart';
+import 'package:daphq/views/widgets/common/custom_snackbar.dart';
 import 'package:daphq/views/widgets/common/daphq_card.dart';
 import 'package:daphq/views/widgets/common/history_dialog.dart';
 import 'package:daphq/views/widgets/common/info_dialog.dart';
@@ -936,5 +939,183 @@ void main() {
         await tester.binding.setSurfaceSize(null);
       },
     );
+
+    testWidgets(
+      'TransferProgressView shows directLinkStatus during Direct setup and defers to peer accept prompt',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 690));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            isDirectLinkConnecting: true,
+            directLinkStatus: 'Switching to Wi-Fi network...',
+            model: TransferModel(
+              status: 'Connecting...',
+              phase: TransferPhase.waitingAuth,
+            ),
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: const TransferProgressView(isDesktop: false),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('Switching to Wi-Fi network...'), findsOneWidget);
+        expect(find.text('Connecting...'), findsNothing);
+
+        // Once the receiver accept prompt arrives, show the peer accept status.
+        cubit.pushState(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            isDirectLinkConnecting: true,
+            directLinkStatus: 'Connecting directly to Omar-PC...',
+            model: TransferModel(
+              status: 'Waiting for Omar-PC to accept...',
+              phase: TransferPhase.waitingAuth,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.text('Waiting for Omar-PC to accept...'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'CustomSnackBar handles rapid show and same-frame hide cleanly without leaking timers',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 690));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
+        addTearDown(cubit.close);
+
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: Builder(
+              builder: (ctx) {
+                capturedContext = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Same-frame show -> hide must not throw or leave a lingering overlay.
+        CustomSnackBar.show(
+          capturedContext,
+          message: 'Transient notice',
+          duration: const Duration(milliseconds: 200),
+        );
+        CustomSnackBar.hide();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Transient notice'), findsNothing);
+
+        // Subsequent show displays and auto-dismisses cleanly.
+        CustomSnackBar.show(
+          capturedContext,
+          message: 'Final notice',
+          duration: const Duration(milliseconds: 200),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Final notice'), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump(const Duration(milliseconds: 450));
+        expect(find.text('Final notice'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('resolvePickedDirectoryPath & DesktopWindowHelper', () {
+    test('resolves file:// and Android SAF content:// directory URIs cleanly', () {
+      expect(resolvePickedDirectoryPath(null), isNull);
+
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse('file:///C:/Users/Omar/Downloads/Daphq/'),
+          windows: true,
+        ),
+        r'C:\Users\Omar\Downloads\Daphq',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse('file:///C:/'),
+          windows: true,
+        ),
+        r'C:\',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse('file:///home/omar/Downloads/'),
+          windows: false,
+        ),
+        '/home/omar/Downloads',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/primary%3ADownload%2FDaphq',
+          ),
+        ),
+        '/storage/emulated/0/Download/Daphq',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/1234-5678%3AMusic%2FRock',
+          ),
+        ),
+        '/storage/1234-5678/Music/Rock',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.externalstorage.documents/tree/home%3AWork',
+          ),
+        ),
+        '/storage/emulated/0/Documents/Work',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.providers.downloads.documents/tree/downloads',
+          ),
+        ),
+        '/storage/emulated/0/Download',
+      );
+      expect(
+        resolvePickedDirectoryPath(
+          Uri.parse(
+            'content://com.android.providers.downloads.documents/tree/raw%3A%2Fstorage%2Femulated%2F0%2FDownload%2FExport',
+          ),
+        ),
+        '/storage/emulated/0/Download/Export',
+      );
+    });
+
+    test('DesktopWindowHelper degrades safely in headless test environments', () async {
+      await DesktopWindowHelper.focus();
+      await DesktopWindowHelper.bringToFront();
+      // Should never throw when nativeapi DLL/window handle is unavailable.
+      expect(true, isTrue);
+    });
   });
 }

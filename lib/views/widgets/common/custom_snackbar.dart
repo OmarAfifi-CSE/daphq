@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'package:material_ui/material_ui.dart';
 import '../../../core/app_colors.dart';
 
 class CustomSnackBar {
@@ -12,8 +13,15 @@ class CustomSnackBar {
     Duration duration = const Duration(seconds: 4),
     SnackBarAction? action,
   }) {
-    // If the same message is already showing, don't trigger a full re-show logic
-    if (_dataNotifier.value?.message == message) return;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+
+    // If the same message is already actively mounted, don't trigger a full re-show
+    if (_entry != null &&
+        _entry!.mounted &&
+        _dataNotifier.value?.message == message) {
+      return;
+    }
 
     _dataNotifier.value = SnackBarData(
       message: message,
@@ -22,17 +30,20 @@ class CustomSnackBar {
       action: action,
     );
 
-    if (_entry == null) {
+    if (_entry == null || !_entry!.mounted) {
       _entry = OverlayEntry(
         builder: (context) => _GlobalSnackBarWidget(
           notifier: _dataNotifier,
           onDismiss: () {
-            _entry?.remove();
+            final entry = _entry;
             _entry = null;
+            if (entry != null && entry.mounted) {
+              entry.remove();
+            }
           },
         ),
       );
-      Overlay.of(context).insert(_entry!);
+      overlay.insert(_entry!);
     }
   }
 
@@ -42,18 +53,20 @@ class CustomSnackBar {
 }
 
 class SnackBarData {
+  static int _nextId = 0;
+
+  final int id;
   final String message;
   final Color backgroundColor;
   final Duration duration;
   final SnackBarAction? action;
-  final DateTime timestamp;
 
   SnackBarData({
     required this.message,
     required this.backgroundColor,
     required this.duration,
     this.action,
-  }) : timestamp = DateTime.now();
+  }) : id = ++_nextId;
 }
 
 class _GlobalSnackBarWidget extends StatefulWidget {
@@ -75,6 +88,7 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
   late Animation<double> _animation;
   SnackBarData? _currentData;
   bool _isVisible = false;
+  Timer? _dismissTimer;
 
   @override
   void initState() {
@@ -89,11 +103,13 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
     );
 
     widget.notifier.addListener(_onDataChanged);
-    _onDataChanged();
+    _onDataChanged(fromInit: true);
   }
 
-  void _onDataChanged() {
+  void _onDataChanged({bool fromInit = false}) {
     final newData = widget.notifier.value;
+    _dismissTimer?.cancel();
+    _dismissTimer = null;
 
     if (newData == null) {
       if (_isVisible) {
@@ -103,11 +119,21 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
             widget.onDismiss();
           }
         });
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.notifier.value == null) {
+            widget.onDismiss();
+          }
+        });
       }
       return;
     }
 
-    setState(() => _currentData = newData);
+    if (fromInit) {
+      _currentData = newData;
+    } else if (mounted) {
+      setState(() => _currentData = newData);
+    }
 
     if (!_isVisible) {
       _isVisible = true;
@@ -115,9 +141,9 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
     }
 
     // Auto-dismiss logic
-    final timestamp = newData.timestamp;
-    Future.delayed(newData.duration, () {
-      if (mounted && widget.notifier.value?.timestamp == timestamp) {
+    final int shownId = newData.id;
+    _dismissTimer = Timer(newData.duration, () {
+      if (mounted && widget.notifier.value?.id == shownId) {
         widget.notifier.value = null;
       }
     });
@@ -125,6 +151,8 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
 
   @override
   void dispose() {
+    _dismissTimer?.cancel();
+    _dismissTimer = null;
     widget.notifier.removeListener(_onDataChanged);
     _controller.dispose();
     super.dispose();
