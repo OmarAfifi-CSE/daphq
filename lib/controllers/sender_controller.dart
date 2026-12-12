@@ -92,9 +92,20 @@ class SenderController {
         ),
       );
 
-      // 1. Prepare file list from multiple paths
+      // 1. Prepare file list & empty subfolder list from multiple paths
       final List<Map<String, dynamic>> fileList = [];
+      final Set<String> allRelativeDirs = <String>{};
+      final Set<String> nonEmptyDirs = <String>{};
       int discoveredCount = 0;
+
+      void markAncestorsNonEmpty(String relFilePath) {
+        var idx = relFilePath.lastIndexOf('/');
+        while (idx > 0) {
+          final parent = relFilePath.substring(0, idx);
+          if (!nonEmptyDirs.add(parent)) break;
+          idx = parent.lastIndexOf('/');
+        }
+      }
 
       Future<void> flushBatch(List<File> batch, String fromPath) async {
         if (_isCancelled) return;
@@ -118,6 +129,7 @@ class SenderController {
         for (final r in results) {
           if (r != null) {
             fileList.add(r);
+            markAncestorsNonEmpty(r["path"] as String);
             totalSizeBytes += r["size"] as int;
           }
         }
@@ -128,6 +140,12 @@ class SenderController {
         if (await FileSystemEntity.isDirectory(path)) {
           final dir = Directory(path);
           final fromPath = dir.parent.path;
+          final rootRel = p
+              .relative(dir.path, from: fromPath)
+              .replaceAll(r'\', '/');
+          if (rootRel.isNotEmpty && rootRel != '.') {
+            allRelativeDirs.add(rootRel);
+          }
           const int batchSize = 64;
           final List<File> batch = [];
 
@@ -136,7 +154,14 @@ class SenderController {
                   .list(recursive: true, followLinks: false)
                   .handleError((_) {})) {
             if (_isCancelled) break;
-            if (entity is File) {
+            if (entity is Directory) {
+              final relDir = p
+                  .relative(entity.path, from: fromPath)
+                  .replaceAll(r'\', '/');
+              if (relDir.isNotEmpty && relDir != '.') {
+                allRelativeDirs.add(relDir);
+              }
+            } else if (entity is File) {
               batch.add(entity);
               discoveredCount++;
 
@@ -172,10 +197,24 @@ class SenderController {
 
       deduplicateRelativePaths(fileList);
 
-      if (fileList.isEmpty) throw "No files found in selection.";
+      // Keep only leaf empty directories so recursive creation restores the full
+      // folder tree cleanly without redundant metadata entries.
+      final candidateEmptyDirs = allRelativeDirs
+          .where((d) => !nonEmptyDirs.contains(d))
+          .toList()
+        ..sort((a, b) => b.length.compareTo(a.length));
+      final List<String> emptyDirs = <String>[];
+      for (final dirRel in candidateEmptyDirs) {
+        final prefix = '$dirRel/';
+        final hasEmptyDescendant = emptyDirs.any((d) => d.startsWith(prefix));
+        if (!hasEmptyDescendant) {
+          emptyDirs.add(dirRel);
+        }
+      }
+      emptyDirs.sort();
 
-      if (totalSizeBytes == 0) {
-        throw "Error: The selected item is empty (0.0 MB).";
+      if (fileList.isEmpty && emptyDirs.isEmpty) {
+        throw "No files found in selection.";
       }
 
       String resolveName(String path) {
@@ -217,6 +256,7 @@ class SenderController {
         "files": fileList
             .map((e) => {"path": e["path"], "size": e["size"]})
             .toList(),
+        if (emptyDirs.isNotEmpty) "emptyDirs": emptyDirs,
       };
 
       final String preflightHeader = "${jsonEncode(metadata)}\n";
@@ -847,6 +887,10 @@ class SenderController {
           if (_isCancelled) throw "Transfer Cancelled";
           final File fileToRead = File(f["absPath"] as String);
           final int fileSize = f["size"] as int;
+          if (fileSize == 0) {
+            reportBytesSent(0, p.basename(f["path"] as String));
+            continue;
+          }
           int bytesSentForFile = 0;
 
           if (fileSize <= 64 * 1024) {

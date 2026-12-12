@@ -16,6 +16,7 @@ import 'package:daphq/models/transfer_model.dart';
 import 'package:daphq/security/device_identity_service.dart';
 import 'package:daphq/security/trusted_devices_service.dart';
 import 'package:daphq/services/discovery_service.dart';
+import 'package:daphq/services/history_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeDirectNativeBridge extends DirectNativeBridge {
@@ -2774,5 +2775,296 @@ void main() {
     expect(fakeSender.lastTargetIp, '192.168.137.55');
     expect(cubit.state.model.phase, TransferPhase.done);
     expect(errors, isEmpty);
+  });
+
+  test('incoming joinHost failure sends fast joinFailed signal over LAN and shows Android Wi-Fi prompt guidance', () async {
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+    fakeBridge.clientToReturn = null;
+
+    final senderFp = List.filled(64, 'a').join();
+    final sentControls = <Map<String, dynamic>>[];
+    final joinFailedSent = Completer<void>();
+
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 15),
+      }) async {
+        sentControls.add({
+          'host': host,
+          'port': port,
+          'action': action,
+          'expectedPeerFingerprint': expectedPeerFingerprint,
+        });
+        if (action == 'joinFailed' && !joinFailedSent.isCompleted) {
+          joinFailedSent.complete();
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'Pixel 9');
+    await cubit.startReceiver();
+
+    final seenStatuses = <String>[];
+    final sub = cubit.stream.listen((s) {
+      if (s.directLinkStatus != null) seenStatuses.add(s.directLinkStatus!);
+    });
+    addTearDown(sub.cancel);
+
+    final resp = await fakeReceiver.capturedDirectControl!(
+      DirectControlRequest(
+        requestId: 'req-join-android-prompt',
+        senderIp: '192.168.1.50',
+        senderPeerId: 'win-sender-peer',
+        senderDeviceName: 'Omar-PC',
+        senderFingerprint: senderFp,
+        action: 'joinHost',
+        ssid: 'DIRECT-DQ-WIN',
+        psk: 'secretpass',
+        hostIp: '192.168.137.1',
+        port: 45678,
+        useReverseConnect: true,
+        isIdentityVerified: true,
+      ),
+    );
+    expect(resp['ok'], isTrue);
+    await joinFailedSent.future.timeout(const Duration(seconds: 2));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(
+      seenStatuses.any(
+        (s) => s.contains('Tap "Connect" on the Wi-Fi prompt for Omar-PC'),
+      ),
+      isTrue,
+    );
+    expect(sentControls, hasLength(1));
+    expect(sentControls.first['host'], '192.168.1.50');
+    expect(sentControls.first['action'], 'joinFailed');
+    expect(sentControls.first['expectedPeerFingerprint'], senderFp);
+    expect(cubit.state.isDirectLinkConnecting, isFalse);
+  });
+
+  test('sender receiving verified joinFailed aborts reverse wait immediately and falls back to Router LAN cleanly', () async {
+    final sampleFile = File('${tempDir.path}/fast_join_fail.txt');
+    await sampleFile.writeAsString('fast-fallback-payload');
+
+    final peerFp = List.filled(64, 'b').join();
+    final wrongFp = List.filled(64, 'c').join();
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-PIXEL',
+      psk: 'pixel5gpass',
+      hostIp: '192.168.49.1',
+      frequencyMhz: 5200,
+    );
+
+    final winPeer = UnifiedPeer(
+      peerId: 'win-peer-fastfail',
+      name: 'Omar-PC',
+      platform: PeerPlatform.windows,
+      lanIp: '192.168.1.80',
+      port: 62004,
+      certFingerprint: peerFp,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.windows,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final controlActions = <String>[];
+    final joinHostSent = Completer<void>();
+
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 15),
+      }) async {
+        controlActions.add(action);
+        if (action == 'joinHost' && !joinHostSent.isCompleted) {
+          joinHostSent.complete();
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'Pixel 9');
+    await cubit.startReceiver();
+
+    // Attempt 1 (reverse Direct) waits until failReverseSetup fires; attempt 2 (LAN) succeeds.
+    final reverseWait = Completer<void>();
+    fakeSender.triggerReverseListeningOnCustomSend = true;
+    fakeSender.onFailReverseSetup = (err) {
+      if (!reverseWait.isCompleted) reverseWait.completeError(err);
+    };
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      if (idx == 1) {
+        await reverseWait.future;
+        return;
+      }
+      onUpdate(
+        TransferModel(
+          status: 'Transfer Complete!',
+          progress: 1.0,
+          phase: TransferPhase.done,
+        ),
+      );
+    };
+
+    final errors = <String>[];
+    final failedFlashes = <TransferPhase>[];
+    final sub = cubit.stream.listen((s) {
+      if (s.errorMessage != null) errors.add(s.errorMessage!);
+      if (s.model.phase == TransferPhase.failed) {
+        failedFlashes.add(s.model.phase);
+      }
+    });
+    addTearDown(sub.cancel);
+
+    final sendFuture = cubit.sendToPeer(winPeer, paths: [sampleFile.path]);
+    await joinHostSent.future.timeout(const Duration(seconds: 2));
+
+    final handler = fakeReceiver.capturedDirectControl!;
+    // Unrelated peer must be ignored.
+    final unrelatedResp = await handler(
+      DirectControlRequest(
+        requestId: 'req-unrelated',
+        senderIp: '192.168.1.99',
+        senderPeerId: 'other-peer-id',
+        senderDeviceName: 'Stranger',
+        senderFingerprint: wrongFp,
+        action: 'joinFailed',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(unrelatedResp['ok'], isFalse);
+    expect(reverseWait.isCompleted, isFalse);
+
+    // Mismatched fingerprint claiming active peerId must be ignored.
+    final spoofFpResp = await handler(
+      DirectControlRequest(
+        requestId: 'req-wrong-fp',
+        senderIp: '192.168.1.80',
+        senderPeerId: winPeer.peerId,
+        senderDeviceName: 'Omar-PC',
+        senderFingerprint: wrongFp,
+        action: 'joinFailed',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(spoofFpResp['ok'], isFalse);
+    expect(reverseWait.isCompleted, isFalse);
+
+    // Valid verified joinFailed from active peer immediately aborts reverse wait.
+    final validResp = await handler(
+      DirectControlRequest(
+        requestId: 'req-valid-fail',
+        senderIp: '192.168.1.80',
+        senderPeerId: winPeer.peerId,
+        senderDeviceName: 'Omar-PC',
+        senderFingerprint: peerFp,
+        action: 'joinFailed',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(validResp['ok'], isTrue);
+
+    await sendFuture.timeout(const Duration(seconds: 3));
+    expect(fakeSender.callCount, 2);
+    expect(fakeSender.lastTargetIp, '192.168.1.80');
+    expect(controlActions, equals(['joinHost']));
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(errors, isEmpty);
+    expect(failedFlashes, isEmpty);
+  });
+
+  test('received empty folder transfer is recorded cleanly in Transfer History', () async {
+    HistoryService.directoryProvider = () async => tempDir;
+    addTearDown(() => HistoryService.directoryProvider = null);
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinRxHistory');
+    await cubit.startReceiver();
+
+    fakeReceiver.lastReceivedMetadata = <String, dynamic>{
+      'files': const <Map<String, dynamic>>[],
+      'emptyDirs': const <String>['EmptyArchive/sub'],
+    };
+
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving...',
+        fileName: 'EmptyArchive',
+        totalSize: 0.0,
+        transferred: 0.0,
+        progress: 0.0,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Complete!',
+        fileName: 'EmptyArchive',
+        totalSize: 0.0,
+        transferred: 0.0,
+        progress: 1.0,
+        phase: TransferPhase.done,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    final entries = await HistoryService.loadHistory();
+    expect(entries, isNotEmpty);
+    expect(entries.first.fileName, 'EmptyArchive');
+    expect(entries.first.direction, 'receive');
+    expect(entries.first.status, 'success');
+    expect(entries.first.fileSizeMB, 0.0);
   });
 }

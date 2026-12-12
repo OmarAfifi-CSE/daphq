@@ -49,7 +49,7 @@ class DirectControlRequest {
   final String senderPeerId;
   final String senderDeviceName;
   final String? senderFingerprint;
-  final String action; // 'startHostAndWait' | 'joinHost' | 'teardown'
+  final String action; // 'startHostAndWait' | 'joinHost' | 'teardown' | 'joinFailed'
   final String? ssid;
   final String? psk;
   final String? hostIp;

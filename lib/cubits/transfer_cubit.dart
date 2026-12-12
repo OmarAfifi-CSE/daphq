@@ -90,6 +90,10 @@ class TransferCubit extends Cubit<TransferState> {
   bool _activeHostedDirectSession = false;
   bool _isStartingHostedDirect = false;
   bool _isDirectTransferActive = false;
+  bool _activeDirectJoinFailed = false;
+  String? _activeDirectPeerId;
+  String? _activeDirectExpectedFp;
+  String? _activeDirectExpectedFpPrefix;
   Timer? _hostedDirectWatchdogTimer;
   String? _activeDirectRouteLabel;
   int? _activeDirectFrequencyMhz;
@@ -421,6 +425,14 @@ class TransferCubit extends Cubit<TransferState> {
         return;
       }
 
+      if (event.action == 'joinFailed') {
+        _handleIncomingJoinFailed(
+          peerId: event.peerId,
+          peerFingerprint: event.peerFingerprint,
+        );
+        return;
+      }
+
       if (event.action == 'joinHost') {
         unawaited(_handleIncomingJoinHost(event));
         return;
@@ -479,6 +491,13 @@ class TransferCubit extends Cubit<TransferState> {
       await _stopHostedDirectSession();
       return <String, dynamic>{'ok': true};
     }
+    if (req.action == 'joinFailed') {
+      final handled = _handleIncomingJoinFailed(
+        peerId: req.senderPeerId,
+        peerFingerprint: req.senderFingerprint,
+      );
+      return <String, dynamic>{'ok': handled};
+    }
     if (state.receiveFolder == null) {
       return <String, dynamic>{'ok': false, 'error': 'receiverFolderUnset'};
     }
@@ -515,6 +534,7 @@ class TransferCubit extends Cubit<TransferState> {
             reverseToken: req.reverseToken,
           ),
           cameFromLan: true,
+          senderLanIp: req.senderIp,
         ),
       );
       return <String, dynamic>{'ok': true};
@@ -592,9 +612,121 @@ class TransferCubit extends Cubit<TransferState> {
     return <String, dynamic>{'ok': false, 'error': 'unknownAction'};
   }
 
+  bool _handleIncomingJoinFailed({
+    required String peerId,
+    String? peerFingerprint,
+  }) {
+    if (!_isDirectTransferActive) return false;
+    final normalizedPeer = peerId.trim().toLowerCase();
+    if (_activeDirectPeerId == null ||
+        normalizedPeer.isEmpty ||
+        normalizedPeer != _activeDirectPeerId) {
+      return false;
+    }
+
+    final normalizedFp = peerFingerprint?.trim().toLowerCase();
+    if (_activeDirectExpectedFp != null && _activeDirectExpectedFp!.isNotEmpty) {
+      if (normalizedFp == null || normalizedFp != _activeDirectExpectedFp) {
+        return false;
+      }
+    } else if (_activeDirectExpectedFpPrefix != null &&
+        _activeDirectExpectedFpPrefix!.isNotEmpty) {
+      if (normalizedFp != null &&
+          normalizedFp.isNotEmpty &&
+          !normalizedFp.startsWith(_activeDirectExpectedFpPrefix!)) {
+        return false;
+      }
+    }
+
+    _activeDirectJoinFailed = true;
+    _sender.failReverseSetup('Peer could not join the direct Wi-Fi link.');
+    return true;
+  }
+
+  Future<void> _sendDirectJoinFailedSignal({
+    required String peerId,
+    String? lanIp,
+    String? sourceBleAddress,
+    String? expectedPeerFingerprint,
+  }) async {
+    if (isClosed) return;
+    try {
+      final senderPeer = _peerRegistry.getByPeerId(peerId);
+      final String? targetLanIp =
+          (lanIp != null && lanIp.isNotEmpty) ? lanIp : senderPeer?.lanIp;
+      final int targetPort = (senderPeer != null && senderPeer.port > 0)
+          ? senderPeer.port
+          : AppConstants.transferPort;
+      final String? resolvedFp =
+          (expectedPeerFingerprint != null &&
+                  expectedPeerFingerprint.trim().isNotEmpty)
+              ? expectedPeerFingerprint.trim().toLowerCase()
+              : senderPeer?.certFingerprint?.trim().toLowerCase();
+      final String? resolvedPrefix =
+          senderPeer?.fingerprintPrefix?.trim().toLowerCase();
+      final identity = _localIdentity ?? await _identityService.loadOrCreate();
+      _localIdentity = identity;
+      if (isClosed) return;
+      final localCaps =
+          _localRadioCaps ??
+          LocalRadioCapabilities.fallbackForPlatform(
+            DirectNativeBridge.currentPlatform(),
+          );
+
+      bool sent = false;
+      if (targetLanIp != null &&
+          targetLanIp.isNotEmpty &&
+          ((resolvedFp != null && resolvedFp.isNotEmpty) ||
+              (resolvedPrefix != null && resolvedPrefix.isNotEmpty))) {
+        try {
+          await _directControlSender(
+            host: targetLanIp,
+            port: targetPort,
+            localIdentity: identity,
+            localDeviceName: state.deviceName,
+            localPort: _activeListenPort,
+            action: 'joinFailed',
+            expectedPeerFingerprint: resolvedFp,
+            onVerifyPeerFingerprint:
+                (resolvedFp == null || resolvedFp.isEmpty) &&
+                        resolvedPrefix != null &&
+                        resolvedPrefix.isNotEmpty
+                    ? (actualFp) async =>
+                        actualFp.toLowerCase().startsWith(resolvedPrefix)
+                    : null,
+            connectTimeout: const Duration(seconds: 2),
+            responseTimeout: const Duration(seconds: 2),
+          );
+          sent = true;
+        } catch (_) {}
+      }
+
+      if (isClosed) return;
+      final String? bleAddr =
+          (sourceBleAddress != null && sourceBleAddress.isNotEmpty)
+              ? sourceBleAddress
+              : senderPeer?.bleAddress;
+      if (!sent && bleAddr != null && bleAddr.isNotEmpty && localCaps.hasBle) {
+        try {
+          await _directBridge.exchangeGattLink(
+            bleAddress: bleAddr,
+            payload: <String, dynamic>{
+              'requestId': generateTransferSessionId(),
+              'peerId': identity.peerId,
+              'peerName': state.deviceName,
+              'peerFingerprint': identity.certFingerprint,
+              'action': 'joinFailed',
+            },
+          );
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
   Future<void> _handleIncomingJoinHost(
     DirectGattLinkRequestEvent event, {
     bool cameFromLan = false,
+    String? senderLanIp,
   }) async {
     if (state.receiveFolder == null || event.ssid == null || event.psk == null) {
       return;
@@ -604,6 +736,8 @@ class TransferCubit extends Cubit<TransferState> {
     }
     _isHandlingIncomingDirect = true;
     bool keepDirectSession = false;
+    bool shouldNotifyJoinFailed = false;
+    String? expectedSenderFp;
     _syncDirectTransientSuppression();
     try {
       final trust = await _validateIncomingDirectTrust(
@@ -613,15 +747,20 @@ class TransferCubit extends Cubit<TransferState> {
       if (!trust.allowed) {
         return;
       }
-      final expectedSenderFp = event.peerFingerprint ?? trust.trustedFingerprint;
+      expectedSenderFp = event.peerFingerprint ?? trust.trustedFingerprint;
 
       if (!event.useReverseConnect && !state.isReceiving) {
         await startReceiver();
       }
+      final PeerPlatform localPlatform =
+          _localRadioCaps?.localPlatform ?? DirectNativeBridge.currentPlatform();
+      final String joinStatus = localPlatform == PeerPlatform.android
+          ? 'Tap "Connect" on the Wi-Fi prompt for ${event.peerName}...'
+          : 'Joining ${directRouteLabelForFrequency(event.frequencyMhz)} from ${event.peerName}...';
       _safeEmit(
         state.copyWith(
           isDirectLinkConnecting: true,
-          directLinkStatus: 'Joining ${directRouteLabelForFrequency(event.frequencyMhz)} from ${event.peerName}...',
+          directLinkStatus: joinStatus,
         ),
       );
       _setActiveDirectFrequency(event.frequencyMhz);
@@ -632,6 +771,7 @@ class TransferCubit extends Cubit<TransferState> {
         expectedGatewayIp: event.hostIp,
       );
       if (conn == null) {
+        shouldNotifyJoinFailed = true;
         // If the sender is reachable on LAN, it transparently falls back to
         // Router LAN TLS — do not flash a false error snackbar before arrival.
         final bool peerHasLan =
@@ -696,6 +836,16 @@ class TransferCubit extends Cubit<TransferState> {
         _activeDirectRouteLabel = null;
         _activeDirectFrequencyMhz = null;
         await _directBridge.stopDirectSession();
+      }
+      if (shouldNotifyJoinFailed) {
+        unawaited(
+          _sendDirectJoinFailedSignal(
+            peerId: event.peerId,
+            lanIp: senderLanIp,
+            sourceBleAddress: event.sourceBleAddress,
+            expectedPeerFingerprint: expectedSenderFp,
+          ),
+        );
       }
       _syncDirectTransientSuppression();
       _safeEmit(
@@ -1320,7 +1470,9 @@ class TransferCubit extends Cubit<TransferState> {
 
         final List<dynamic> filesList =
             _receiver.lastReceivedMetadata?["files"] ?? [];
-        if (filesList.isNotEmpty) {
+        final List<dynamic> emptyDirsList =
+            _receiver.lastReceivedMetadata?["emptyDirs"] ?? [];
+        if (filesList.isNotEmpty || emptyDirsList.isNotEmpty) {
           final Map<String, double> items = {};
           for (final f in filesList) {
             final String pathStr = f["path"] as String;
@@ -1328,6 +1480,14 @@ class TransferCubit extends Cubit<TransferState> {
             final String topLevelName = p.posix.split(pathStr).first;
             items[topLevelName] =
                 (items[topLevelName] ?? 0.0) + (size / 1024 / 1024);
+          }
+          for (final dirEntry in emptyDirsList) {
+            if (dirEntry is String && dirEntry.isNotEmpty) {
+              final String topLevelName = p.posix.split(dirEntry).first;
+              if (topLevelName.isNotEmpty) {
+                items.putIfAbsent(topLevelName, () => 0.0);
+              }
+            }
           }
 
           final List<HistoryEntryInput> entries = [];
@@ -1338,7 +1498,7 @@ class TransferCubit extends Cubit<TransferState> {
                 fileSizeMB: entry.value,
                 direction: 'receive',
                 status: status,
-                localPath: status == 'success'
+                localPath: status == 'success' && state.receiveFolder != null
                     ? p.join(state.receiveFolder!, entry.key)
                     : null,
               ),
@@ -1346,7 +1506,8 @@ class TransferCubit extends Cubit<TransferState> {
           }
           await HistoryService.addEntries(entries);
         } else {
-          if (model.fileName.isNotEmpty && model.totalSize > 0) {
+          if (model.fileName.isNotEmpty &&
+              (model.totalSize > 0 || phase == TransferPhase.done)) {
             await HistoryService.addEntry(
               fileName: model.fileName,
               fileSizeMB: model.totalSize,
@@ -1994,6 +2155,11 @@ class TransferCubit extends Cubit<TransferState> {
           plan.strategy == LinkExecutionStrategy.bleTriggeredDirectP2p) {
         directSessionStarted = true;
         _isDirectTransferActive = true;
+        _activeDirectJoinFailed = false;
+        _activeDirectPeerId = peer.peerId.trim().toLowerCase();
+        _activeDirectExpectedFp = peer.certFingerprint?.trim().toLowerCase();
+        _activeDirectExpectedFpPrefix =
+            peer.fingerprintPrefix?.trim().toLowerCase();
         _syncDirectTransientSuppression();
         final String? initialLanIp = peer.lanIp;
         bool peerResponded = false;
@@ -2053,8 +2219,13 @@ class TransferCubit extends Cubit<TransferState> {
 
           // Pre-bytes Direct setup failed: teardown direct state, wait briefly
           // for Router Wi-Fi recovery if needed, and transparently fall back to LAN TLS.
+          final bool peerReportedJoinFailed = _activeDirectJoinFailed;
           _activeDirectRouteLabel = null;
           _activeDirectFrequencyMhz = null;
+          _activeDirectJoinFailed = false;
+          _activeDirectPeerId = null;
+          _activeDirectExpectedFp = null;
+          _activeDirectExpectedFpPrefix = null;
           await _directBridge.stopDirectSession();
           directSessionStarted = false;
           _isDirectTransferActive = false;
@@ -2093,7 +2264,7 @@ class TransferCubit extends Cubit<TransferState> {
             }
           }
 
-          if (remoteDirectSignaled) {
+          if (remoteDirectSignaled && !peerReportedJoinFailed) {
             await _sendDirectTeardownSignal(
               peer: peer,
               identity: identity,
@@ -2231,6 +2402,10 @@ class TransferCubit extends Cubit<TransferState> {
     } finally {
       if (mySendToken == _sendSessionToken) {
         _activeDirectRouteLabel = null;
+        _activeDirectJoinFailed = false;
+        _activeDirectPeerId = null;
+        _activeDirectExpectedFp = null;
+        _activeDirectExpectedFpPrefix = null;
         _isDirectTransferActive = false;
         await _syncTransferIsolation(sending: false);
         if (directSessionStarted) {
@@ -2433,9 +2608,12 @@ class TransferCubit extends Cubit<TransferState> {
       }
       _setActiveDirectFrequency(hostInfo.frequencyMhz);
 
+      final String waitingPeerStatus = peer.platform == PeerPlatform.android
+          ? 'Waiting for ${peer.name} to confirm Wi-Fi prompt...'
+          : 'Connecting directly to ${peer.name}...';
       _safeEmit(
         state.copyWith(
-          directLinkStatus: 'Connecting directly to ${peer.name}...',
+          directLinkStatus: waitingPeerStatus,
         ),
       );
 
@@ -2534,6 +2712,7 @@ class TransferCubit extends Cubit<TransferState> {
               return false;
             }
             verifiedFingerprint = normalizedFp;
+            _activeDirectExpectedFp = normalizedFp;
           }
           return true;
         } catch (e, st) {
@@ -2587,15 +2766,18 @@ class TransferCubit extends Cubit<TransferState> {
         }
         _safeEmit(
           state.copyWith(
-            directLinkStatus: 'Connecting directly to ${peer.name}...',
+            directLinkStatus: waitingPeerStatus,
           ),
         );
         final int activeSendToken = _sendSessionToken;
         final clientIp = await _waitForHostedClientIp(
-          isAborted: () => _sendSessionToken != activeSendToken,
+          isAborted: () =>
+              _sendSessionToken != activeSendToken || _activeDirectJoinFailed,
         );
         if (clientIp == null) {
-          throw '${peer.name} did not join the Direct 5GHz link in time.';
+          throw _activeDirectJoinFailed
+              ? '${peer.name} could not join the Direct link.'
+              : '${peer.name} did not join the Direct 5GHz link in time.';
         }
         onWifiSwitched();
         await _sender.sendData(
@@ -2779,9 +2961,13 @@ class TransferCubit extends Cubit<TransferState> {
       onRemoteDirectSignaled?.call();
 
       _setActiveDirectFrequency(freqMhz);
+      final String clientConnectStatus =
+          localCaps.localPlatform == PeerPlatform.android
+              ? 'Tap "Connect" on the Wi-Fi prompt to link with ${peer.name}...'
+              : 'Connecting directly to ${peer.name}...';
       _safeEmit(
         state.copyWith(
-          directLinkStatus: 'Connecting directly to ${peer.name}...',
+          directLinkStatus: clientConnectStatus,
         ),
       );
       onWifiSwitched();

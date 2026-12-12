@@ -2058,6 +2058,297 @@ void main() {
         expect(sendUpdates.last.phase, TransferPhase.done);
       },
     );
+
+    test(
+      'preserves nested empty subfolders alongside real files and remaps duplicate folder root cleanly',
+      () async {
+        final projectDir = Directory(p.join(sendDir.path, 'Project'));
+        final docsDir = Directory(p.join(projectDir.path, 'docs'));
+        final emptySub = Directory(p.join(projectDir.path, 'empty_sub'));
+        final deepEmpty = Directory(
+          p.join(projectDir.path, 'nested', 'deep_empty'),
+        );
+        docsDir.createSync(recursive: true);
+        emptySub.createSync(recursive: true);
+        deepEmpty.createSync(recursive: true);
+
+        final readme = File(p.join(docsDir.path, 'readme.txt'));
+        await readme.writeAsString('hello empty subfolder world');
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        int completedCount = 0;
+        Completer<void> nextDone = Completer<void>();
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: receiveDir.path,
+            deviceName: 'FolderRx',
+            port: 0,
+            tlsContext: rxIdentity.createServerContext(),
+            localIdentity: rxIdentity,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            freeBytesProvider: () async => 1024 * 1024 * 1024,
+            onUpdate: (m) {
+              if (m.phase == TransferPhase.done) {
+                completedCount++;
+                if (!nextDone.isCompleted) nextDone.complete();
+              }
+            },
+            onRequestAuth: (_, _, _, _) async => true,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          // 1. First transfer: original Project/ directory with files + empty subfolders
+          await SenderController().sendData(
+            paths: [projectDir.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'FolderRx',
+            senderDeviceName: 'FolderTx',
+            useTls: true,
+            parallelStreams: 4,
+            expectedPeerFingerprint: rxIdentity.certFingerprint,
+            localIdentity: txIdentity,
+            onUpdate: (_) {},
+          );
+          await nextDone.future.timeout(const Duration(seconds: 5));
+
+          expect(
+            await File(
+              p.join(receiveDir.path, 'Project', 'docs', 'readme.txt'),
+            ).readAsString(),
+            'hello empty subfolder world',
+          );
+          expect(
+            Directory(p.join(receiveDir.path, 'Project', 'empty_sub'))
+                .existsSync(),
+            isTrue,
+          );
+          expect(
+            Directory(
+              p.join(receiveDir.path, 'Project', 'nested', 'deep_empty'),
+            ).existsSync(),
+            isTrue,
+          );
+
+          // 2. Duplicate transfer: root remaps to Project (1) for BOTH files and emptyDirs
+          nextDone = Completer<void>();
+          await SenderController().sendData(
+            paths: [projectDir.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'FolderRx',
+            senderDeviceName: 'FolderTx',
+            useTls: true,
+            parallelStreams: 4,
+            expectedPeerFingerprint: rxIdentity.certFingerprint,
+            localIdentity: txIdentity,
+            onUpdate: (_) {},
+          );
+          await nextDone.future.timeout(const Duration(seconds: 5));
+
+          expect(completedCount, 2);
+          expect(
+            await File(
+              p.join(receiveDir.path, 'Project (1)', 'docs', 'readme.txt'),
+            ).readAsString(),
+            'hello empty subfolder world',
+          );
+          expect(
+            Directory(p.join(receiveDir.path, 'Project (1)', 'empty_sub'))
+                .existsSync(),
+            isTrue,
+          );
+          expect(
+            Directory(
+              p.join(receiveDir.path, 'Project (1)', 'nested', 'deep_empty'),
+            ).existsSync(),
+            isTrue,
+          );
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
+
+    test(
+      'transfers a single 0-byte file and a completely empty folder end-to-end cleanly',
+      () async {
+        final zeroFile = File(p.join(sendDir.path, 'empty.txt'));
+        await zeroFile.writeAsBytes(const <int>[]);
+
+        final emptyTree = Directory(
+          p.join(sendDir.path, 'OnlyEmpty', 'nested_empty'),
+        );
+        emptyTree.createSync(recursive: true);
+        final emptyRoot = Directory(p.join(sendDir.path, 'OnlyEmpty'));
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        Completer<void> nextDone = Completer<void>();
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: receiveDir.path,
+            deviceName: 'ZeroRx',
+            port: 0,
+            tlsContext: rxIdentity.createServerContext(),
+            localIdentity: rxIdentity,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            freeBytesProvider: () async => 1024 * 1024 * 1024,
+            onUpdate: (m) {
+              if (m.phase == TransferPhase.done && !nextDone.isCompleted) {
+                nextDone.complete();
+              }
+            },
+            onRequestAuth: (_, _, _, _) async => true,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          // 1. Single 0-byte file
+          final zeroUpdates = <TransferModel>[];
+          await SenderController().sendData(
+            paths: [zeroFile.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'ZeroRx',
+            senderDeviceName: 'ZeroTx',
+            useTls: true,
+            parallelStreams: 4,
+            expectedPeerFingerprint: rxIdentity.certFingerprint,
+            localIdentity: txIdentity,
+            onUpdate: zeroUpdates.add,
+          );
+          await nextDone.future.timeout(const Duration(seconds: 5));
+
+          final savedZero = File(p.join(receiveDir.path, 'empty.txt'));
+          expect(savedZero.existsSync(), isTrue);
+          expect(savedZero.lengthSync(), 0);
+          expect(zeroUpdates.last.phase, TransferPhase.done);
+
+          // 2. Completely empty nested folder
+          nextDone = Completer<void>();
+          final folderUpdates = <TransferModel>[];
+          await SenderController().sendData(
+            paths: [emptyRoot.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'ZeroRx',
+            senderDeviceName: 'ZeroTx',
+            useTls: true,
+            parallelStreams: 4,
+            expectedPeerFingerprint: rxIdentity.certFingerprint,
+            localIdentity: txIdentity,
+            onUpdate: folderUpdates.add,
+          );
+          await nextDone.future.timeout(const Duration(seconds: 5));
+
+          expect(
+            Directory(
+              p.join(receiveDir.path, 'OnlyEmpty', 'nested_empty'),
+            ).existsSync(),
+            isTrue,
+          );
+          expect(folderUpdates.last.phase, TransferPhase.done);
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
+
+    test(
+      'rejects traversal paths in emptyDirs with INVALID_PATH and leaves zero stray folders',
+      () async {
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: receiveDir.path,
+            deviceName: 'SecEmptyRx',
+            port: 0,
+            tlsContext: rxIdentity.createServerContext(),
+            localIdentity: rxIdentity,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            freeBytesProvider: () async => 1024 * 1024 * 1024,
+            onUpdate: (_) {},
+            onRequestAuth: (_, _, _, _) async => true,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          final sock = await connectTransferSocket(
+            host: '127.0.0.1',
+            port: port,
+            useTls: true,
+            timeout: const Duration(seconds: 5),
+            expectedPeerFingerprint: rxIdentity.certFingerprint,
+          );
+          final reader = BufferedSocketReader(sock);
+          addTearDown(() async {
+            await reader.cancel();
+            sock.destroy();
+          });
+
+          sock.write(
+            '${jsonEncode({
+              'v': 2,
+              'sessionId': 'empty-traversal-sid',
+              'streams': 1,
+              'fileName': 'MaliciousFolder',
+              'fileSize': 0,
+              'senderDeviceName': 'Attacker',
+              'isFolder': true,
+              'files': const <Map<String, dynamic>>[],
+              'emptyDirs': const ['../escaped_empty_dir'],
+            })}\n',
+          );
+          await sock.flush();
+
+          final reply = await reader.readJsonHeader(
+            maxHeaderBytes: 64 * 1024,
+            timeout: const Duration(seconds: 5),
+          );
+          expect(reply?.header['status'], 'REJECTED');
+          expect(reply?.header['reason'], 'INVALID_PATH');
+          expect(
+            Directory(
+              p.join(receiveDir.parent.path, 'escaped_empty_dir'),
+            ).existsSync(),
+            isFalse,
+          );
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
   });
 
   group('bindTransferServer resilient fallback', () {

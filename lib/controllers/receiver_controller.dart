@@ -1007,7 +1007,8 @@ class ReceiverController {
     }
 
     if ((_hasActiveTransfer || _activeClient != null || _activeSink != null) &&
-        action != 'teardown') {
+        action != 'teardown' &&
+        action != 'joinFailed') {
       await writeJsonAndClose({'ok': false, 'error': 'busy'});
       return;
     }
@@ -1084,7 +1085,20 @@ class ReceiverController {
           metadata["senderDeviceName"]?.toString() ?? "the other device";
 
       final rawFiles = metadata["files"];
-      if (rawFiles is! List || rawFiles.isEmpty) {
+      final rawEmptyDirs = metadata["emptyDirs"];
+      final List<String> emptyDirsInput = <String>[];
+      if (rawEmptyDirs != null) {
+        if (rawEmptyDirs is! List) {
+          throw "Invalid emptyDirs entry in transfer metadata.";
+        }
+        for (final dirEntry in rawEmptyDirs) {
+          if (dirEntry is! String || dirEntry.trim().isEmpty) {
+            throw "Invalid emptyDirs entry in transfer metadata.";
+          }
+          emptyDirsInput.add(dirEntry);
+        }
+      }
+      if (rawFiles is! List || (rawFiles.isEmpty && emptyDirsInput.isEmpty)) {
         throw "No valid files in transfer metadata.";
       }
       totalExpectedBytes = 0;
@@ -1157,7 +1171,9 @@ class ReceiverController {
                     senderIp: client.remoteAddress.address,
                     senderDeviceName:
                         _currentSenderDeviceName ?? "Unknown Device",
-                    fileCount: rawFiles.length,
+                    fileCount: rawFiles.isNotEmpty
+                        ? rawFiles.length
+                        : emptyDirsInput.length,
                     totalSizeMB: totalSizeMB,
                     senderPeerId: senderPeerId,
                     senderFingerprint: senderFp,
@@ -1169,7 +1185,7 @@ class ReceiverController {
               : onRequestAuth(
                   client.remoteAddress.address,
                   _currentSenderDeviceName ?? "Unknown Device",
-                  rawFiles.length,
+                  rawFiles.isNotEmpty ? rawFiles.length : emptyDirsInput.length,
                   totalSizeMB,
                 ))
           .timeout(
@@ -1790,6 +1806,26 @@ class ReceiverController {
         }
       }
 
+      // Materialize empty subdirectories only after all payload data succeeds
+      // so rejected or cancelled transfers never leave empty stray folders.
+      final finalizedEmptyDirs = metadata["emptyDirs"];
+      if (!_isCancelled &&
+          !_isActiveTransferCancelled &&
+          finalizedEmptyDirs is List &&
+          finalizedEmptyDirs.isNotEmpty) {
+        for (final dirEntry in finalizedEmptyDirs) {
+          if (dirEntry is! String) continue;
+          final dirPath = _resolveContainmentCheckedPath(
+            saveDirectory,
+            dirEntry,
+          );
+          if (!createdDirs.contains(dirPath)) {
+            Directory(dirPath).createSync(recursive: true);
+            createdDirs.add(dirPath);
+          }
+        }
+      }
+
       try {
         client.write('${jsonEncode({"s": "d"})}\n');
         await client.flush().timeout(
@@ -2140,12 +2176,14 @@ class ReceiverController {
     Map<String, dynamic> metadata,
   ) {
     final List<dynamic> files = metadata["files"] as List<dynamic>;
-    if (files.isEmpty) return;
+    final List<dynamic>? rawEmptyDirs = metadata["emptyDirs"] as List<dynamic>?;
+    final bool hasEmptyDirs = rawEmptyDirs != null && rawEmptyDirs.isNotEmpty;
+    if (files.isEmpty && !hasEmptyDirs) return;
 
     final String? originalName = metadata["fileName"]?.toString();
     final bool isFolder = metadata["isFolder"] == true;
 
-    if (!isFolder && files.length == 1) {
+    if (!isFolder && files.length == 1 && !hasEmptyDirs) {
       final safeRel = safeRelativePath(files[0]["path"] as String);
       if (safeRel == null) {
         throw "Security: rejected an unsafe path in the transfer metadata.";
@@ -2162,6 +2200,19 @@ class ReceiverController {
     final Set<String> reservedLower = {};
     final List<List<String>> parsedSegments = [];
 
+    String remapRoot(String rawRoot) {
+      final existing = rootRemap[rawRoot];
+      if (existing != null) return existing;
+      final String uniqueRoot = _generateUniquePath(
+        saveDirectory,
+        rawRoot,
+        reservedLower: reservedLower,
+      );
+      rootRemap[rawRoot] = uniqueRoot;
+      reservedLower.add(uniqueRoot.toLowerCase());
+      return uniqueRoot;
+    }
+
     for (final fMeta in files) {
       final safeRel = safeRelativePath(fMeta["path"] as String);
       if (safeRel == null) {
@@ -2169,17 +2220,7 @@ class ReceiverController {
       }
       final segments = p.posix.split(safeRel);
       parsedSegments.add(segments);
-
-      final String rawRoot = segments.first;
-      if (!rootRemap.containsKey(rawRoot)) {
-        final String uniqueRoot = _generateUniquePath(
-          saveDirectory,
-          rawRoot,
-          reservedLower: reservedLower,
-        );
-        rootRemap[rawRoot] = uniqueRoot;
-        reservedLower.add(uniqueRoot.toLowerCase());
-      }
+      remapRoot(segments.first);
     }
 
     final Set<String> seenTargetsLower = {};
@@ -2204,6 +2245,23 @@ class ReceiverController {
       }
 
       files[i]["path"] = candidateRel;
+    }
+
+    if (hasEmptyDirs) {
+      final List<String> sanitizedEmptyDirs = <String>[];
+      for (final dirEntry in rawEmptyDirs) {
+        if (dirEntry is! String) {
+          throw "Security: rejected an unsafe directory path in the transfer metadata.";
+        }
+        final safeRel = safeRelativePath(dirEntry);
+        if (safeRel == null) {
+          throw "Security: rejected an unsafe directory path in the transfer metadata.";
+        }
+        final segments = p.posix.split(safeRel);
+        segments[0] = remapRoot(segments.first);
+        sanitizedEmptyDirs.add(segments.join('/'));
+      }
+      metadata["emptyDirs"] = sanitizedEmptyDirs;
     }
   }
 
