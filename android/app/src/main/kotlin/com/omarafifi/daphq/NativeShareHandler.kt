@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 
 private const val TAG = "NativeShareHandler"
 
@@ -134,12 +135,22 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
                 val originalName = sanitizeFileName(rawName)
 
                 var destFile: File? = null
+                var bucketDir: File? = null
                 try {
-                    // Use deterministic hash of the URI to naturally deduplicate files shared multiple times
-                    val uriHash = uri.toString().hashCode().toString(16)
-                    val fileName = "${uriHash}_$originalName"
-                    val candidate = File(shareCacheDir, fileName)
-                    if (!candidate.canonicalPath.startsWith(canonicalCachePrefix)) {
+                    // Isolate each shared URI in its own deterministic hash subdirectory
+                    // instead of prepending a hash prefix to the filename itself, so the
+                    // original filename is preserved verbatim while deduplicating re-shares
+                    // and avoiding collisions between distinct URIs sharing a basename.
+                    val uriBucket = sha256HexPrefix(uri.toString(), 16)
+                    val targetBucketDir = File(shareCacheDir, uriBucket)
+                    if (!targetBucketDir.exists()) targetBucketDir.mkdirs()
+                    if (!targetBucketDir.canonicalPath.startsWith(canonicalCachePrefix)) {
+                        throw SecurityException("Unsafe shared bucket rejected")
+                    }
+                    bucketDir = targetBucketDir
+                    val canonicalBucketPrefix = targetBucketDir.canonicalPath + File.separator
+                    val candidate = File(targetBucketDir, originalName)
+                    if (!candidate.canonicalPath.startsWith(canonicalBucketPrefix)) {
                         throw SecurityException("Unsafe shared filename rejected: $originalName")
                     }
                     destFile = candidate
@@ -148,12 +159,13 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
                         ?: throw IOException("Unable to open input stream for shared URI")
                     input.use { stream ->
                         FileOutputStream(candidate).use { output ->
-                            stream.copyTo(output)
+                            stream.copyTo(output, bufferSize = 64 * 1024)
                         }
                     }
 
                     if (!isActive) {
                         candidate.delete() // Clean up if cancelled during copy
+                        targetBucketDir.delete()
                         return@launch
                     }
 
@@ -168,10 +180,18 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    try {
+                        destFile?.delete()
+                        bucketDir?.delete()
+                    } catch (_: Exception) {}
+                    throw e
                 } catch (e: Exception) {
                     try {
                         destFile?.delete()
+                        bucketDir?.delete()
                     } catch (_: Exception) {}
+                    if (!isActive) return@launch
                     // Plan T-015: a failed copy must reach the user — the
                     // "done" event alone would silently drop this file.
                     Log.w(TAG, "Failed to copy shared file $originalName: $e")
@@ -234,20 +254,48 @@ class NativeShareHandler(private val context: Context, messenger: BinaryMessenge
         }
     }
 
+    private fun sha256HexPrefix(input: String, hexChars: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val out = StringBuilder(hexChars)
+        for (byte in digest) {
+            if (out.length >= hexChars) break
+            val v = byte.toInt() and 0xFF
+            out.append(Character.forDigit(v ushr 4, 16))
+            if (out.length < hexChars) {
+                out.append(Character.forDigit(v and 0x0F, 16))
+            }
+        }
+        return out.toString()
+    }
+
     private fun getFileName(uri: Uri): String? {
         var result: String? = null
         if (uri.scheme == "content") {
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (index != -1) {
-                        result = cursor.getString(index)
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (index != -1) {
+                            result = cursor.getString(index)?.takeIf { it.isNotBlank() }
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "ContentResolver DISPLAY_NAME query failed: $e")
             }
         }
-        if (result == null) {
-            result = uri.path?.substringAfterLast('/')
+        if (result.isNullOrBlank()) {
+            val segment = uri.lastPathSegment ?: uri.path
+            result = segment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.takeIf { it.isNotBlank() }
         }
         return result
     }
