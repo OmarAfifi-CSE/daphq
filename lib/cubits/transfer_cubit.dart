@@ -50,6 +50,13 @@ typedef DirectControlSenderFn = Future<Map<String, dynamic>> Function({
   Duration responseTimeout,
 });
 
+typedef HostedClientProberFn = Future<bool> Function(
+  String ip,
+  int port, {
+  String? expectedFingerprint,
+  String? expectedFingerprintPrefix,
+});
+
 class TransferCubit extends Cubit<TransferState> {
   final SenderController _sender;
   final ReceiverController _receiver;
@@ -60,6 +67,8 @@ class TransferCubit extends Cubit<TransferState> {
   final SmartLinkEvaluator _linkEvaluator;
   final PeerRegistry _peerRegistry;
   final DirectControlSenderFn _directControlSender;
+  final HostedClientProberFn? _hostedClientProberOverride;
+  final Duration _existingClientProbeGrace;
 
   Completer<bool>? _authCompleter;
   TransferAuthRequest? _pendingAuthV2Request;
@@ -72,9 +81,17 @@ class TransferCubit extends Cubit<TransferState> {
   Timer? _peerPruneTimer;
   bool _isStartingReceiver = false;
   int _receiverSessionSeq = 0;
+  int _receiveCancelGeneration = 0;
+  bool _pendingCancelledReceiveHistoryLog = false;
   bool _isPreparingSend = false;
   int _sendSessionToken = 0;
   Future<void> _receiverUpdateChain = Future<void>.value();
+  Future<void>? _pendingDirectStopFuture;
+
+  // Retained for 1-tap Retry on failed/cancelled outgoing sends.
+  List<String>? _lastAttemptedSendPaths;
+  UnifiedPeer? _lastAttemptedSendPeer;
+  String? _lastAttemptedTargetIp;
 
   DeviceIdentity? _localIdentity;
   LocalRadioCapabilities? _localRadioCaps;
@@ -88,9 +105,13 @@ class TransferCubit extends Cubit<TransferState> {
   String? _pendingHostReadyExpectedFp;
   String? _pendingHostReadyExpectedFpPrefix;
   bool _activeHostedDirectSession = false;
+  String? _activeHostedDirectOwnerPeerId;
+  String? _activeHostedDirectOwnerFp;
   bool _isStartingHostedDirect = false;
   bool _isDirectTransferActive = false;
   bool _activeDirectJoinFailed = false;
+  bool _activeDirectPeerResponded = false;
+  String? _activeDirectRequestId;
   String? _activeDirectPeerId;
   String? _activeDirectExpectedFp;
   String? _activeDirectExpectedFpPrefix;
@@ -141,6 +162,8 @@ class TransferCubit extends Cubit<TransferState> {
     SmartLinkEvaluator? linkEvaluator,
     PeerRegistry? peerRegistry,
     DirectControlSenderFn? directControlSender,
+    HostedClientProberFn? hostedClientProber,
+    this._existingClientProbeGrace = const Duration(seconds: 3),
     bool autoStart = true,
   }) : _sender = sender ?? SenderController(),
        _receiver = receiver ?? ReceiverController(),
@@ -152,6 +175,7 @@ class TransferCubit extends Cubit<TransferState> {
        _linkEvaluator = linkEvaluator ?? const SmartLinkEvaluator(),
        _peerRegistry = peerRegistry ?? PeerRegistry(),
        _directControlSender = directControlSender ?? sendDirectControl,
+       _hostedClientProberOverride = hostedClientProber,
        super(TransferState(model: TransferModel())) {
     _bindPeerStreams();
     if (autoStart) {
@@ -385,7 +409,7 @@ class TransferCubit extends Cubit<TransferState> {
     }
 
     if (event is DirectGattLinkRequestEvent) {
-      if (event.action == 'hostReady') {
+      if (event.action == 'hostReady' || event.action == 'hostFailed') {
         final normalizedPeer = event.peerId.trim().toLowerCase();
         final normalizedFp = event.peerFingerprint?.trim().toLowerCase();
         final matchesReq = _pendingHostReadyRequestId != null &&
@@ -420,7 +444,13 @@ class TransferCubit extends Cubit<TransferState> {
         if (_pendingHostReadyCompleter != null &&
             !_pendingHostReadyCompleter!.isCompleted &&
             validMatch) {
-          _pendingHostReadyCompleter!.complete(event);
+          if (event.action == 'hostFailed') {
+            _pendingHostReadyCompleter!.completeError(
+              event.error ?? 'directHostFailed',
+            );
+          } else {
+            _pendingHostReadyCompleter!.complete(event);
+          }
         }
         return;
       }
@@ -429,7 +459,24 @@ class TransferCubit extends Cubit<TransferState> {
         _handleIncomingJoinFailed(
           peerId: event.peerId,
           peerFingerprint: event.peerFingerprint,
+          targetRequestId: event.targetRequestId,
         );
+        return;
+      }
+
+      if (event.action == 'teardown') {
+        final normalizedPeer = event.peerId.trim().toLowerCase();
+        final normalizedFp = event.peerFingerprint?.trim().toLowerCase();
+        final bool ownerMatches =
+            _activeHostedDirectSession &&
+            _activeHostedDirectOwnerPeerId != null &&
+            normalizedPeer == _activeHostedDirectOwnerPeerId &&
+            (_activeHostedDirectOwnerFp == null ||
+                (normalizedFp != null &&
+                    normalizedFp == _activeHostedDirectOwnerFp));
+        if (ownerMatches) {
+          unawaited(_stopHostedDirectSession());
+        }
         return;
       }
 
@@ -488,6 +535,18 @@ class TransferCubit extends Cubit<TransferState> {
       return <String, dynamic>{'ok': false, 'error': 'unverifiedSender'};
     }
     if (req.action == 'teardown') {
+      final normalizedPeer = req.senderPeerId.trim().toLowerCase();
+      final normalizedFp = req.senderFingerprint?.trim().toLowerCase();
+      final bool ownerMatches =
+          _activeHostedDirectSession &&
+          _activeHostedDirectOwnerPeerId != null &&
+          normalizedPeer == _activeHostedDirectOwnerPeerId &&
+          (_activeHostedDirectOwnerFp == null ||
+              (normalizedFp != null &&
+                  normalizedFp == _activeHostedDirectOwnerFp));
+      if (!ownerMatches) {
+        return <String, dynamic>{'ok': false, 'error': 'unauthorizedTeardown'};
+      }
       await _stopHostedDirectSession();
       return <String, dynamic>{'ok': true};
     }
@@ -495,6 +554,7 @@ class TransferCubit extends Cubit<TransferState> {
       final handled = _handleIncomingJoinFailed(
         peerId: req.senderPeerId,
         peerFingerprint: req.senderFingerprint,
+        targetRequestId: req.targetRequestId ?? req.reverseToken,
       );
       return <String, dynamic>{'ok': handled};
     }
@@ -505,46 +565,69 @@ class TransferCubit extends Cubit<TransferState> {
       return <String, dynamic>{'ok': false, 'error': 'busy'};
     }
 
-    final trust = await _validateIncomingDirectTrust(
-      req.senderPeerId,
-      req.senderFingerprint,
-    );
-    if (!trust.allowed) {
-      return <String, dynamic>{'ok': false, 'error': 'fingerprintMismatch'};
-    }
-
     if (req.action == 'joinHost') {
       if (req.ssid == null || req.psk == null) {
         return <String, dynamic>{'ok': false, 'error': 'missingCredentials'};
       }
-      unawaited(
-        _handleIncomingJoinHost(
-          DirectGattLinkRequestEvent(
-            requestId: req.requestId,
-            peerId: req.senderPeerId,
-            peerName: req.senderDeviceName,
-            peerFingerprint: req.senderFingerprint,
-            action: 'joinHost',
-            ssid: req.ssid,
-            psk: req.psk,
-            hostIp: req.hostIp,
-            port: req.port,
-            useReverseConnect: req.useReverseConnect,
-            frequencyMhz: req.frequencyMhz,
-            reverseToken: req.reverseToken,
+      // Claim incoming direct slot synchronously before any await to prevent
+      // concurrent BLE + LAN direct control TOCTOU races.
+      _isHandlingIncomingDirect = true;
+      bool handedOff = false;
+      try {
+        final trust = await _validateIncomingDirectTrust(
+          req.senderPeerId,
+          req.senderFingerprint,
+        );
+        if (!trust.allowed) {
+          return <String, dynamic>{'ok': false, 'error': 'fingerprintMismatch'};
+        }
+        handedOff = true;
+        unawaited(
+          _handleIncomingJoinHost(
+            DirectGattLinkRequestEvent(
+              requestId: req.requestId,
+              peerId: req.senderPeerId,
+              peerName: req.senderDeviceName,
+              peerFingerprint: req.senderFingerprint,
+              action: 'joinHost',
+              ssid: req.ssid,
+              psk: req.psk,
+              hostIp: req.hostIp,
+              port: req.port,
+              useReverseConnect: req.useReverseConnect,
+              frequencyMhz: req.frequencyMhz,
+              reverseToken: req.reverseToken,
+            ),
+            cameFromLan: true,
+            senderLanIp: req.senderIp,
+            alreadyClaimedSlot: true,
           ),
-          cameFromLan: true,
-          senderLanIp: req.senderIp,
-        ),
-      );
-      return <String, dynamic>{'ok': true};
+        );
+        return <String, dynamic>{'ok': true, 'requestId': req.requestId};
+      } finally {
+        if (!handedOff) {
+          _isHandlingIncomingDirect = false;
+        }
+      }
     }
 
     if (req.action == 'startHostAndWait') {
+      // Claim host-start lock synchronously before awaiting trust store.
       _isStartingHostedDirect = true;
       _hostedDirectWatchdogTimer?.cancel();
       _syncDirectTransientSuppression();
       try {
+        final trust = await _validateIncomingDirectTrust(
+          req.senderPeerId,
+          req.senderFingerprint,
+        );
+        if (!trust.allowed) {
+          return <String, dynamic>{'ok': false, 'error': 'fingerprintMismatch'};
+        }
+        await _awaitPendingDirectStop();
+        if (isClosed) {
+          return <String, dynamic>{'ok': false, 'error': 'closed'};
+        }
         if (!state.isReceiving) {
           await startReceiver();
         }
@@ -577,6 +660,11 @@ class TransferCubit extends Cubit<TransferState> {
           return <String, dynamic>{'ok': false, 'error': 'directHostFailed'};
         }
         _activeHostedDirectSession = true;
+        _activeHostedDirectOwnerPeerId = req.senderPeerId.trim().toLowerCase();
+        _activeHostedDirectOwnerFp =
+            (req.senderFingerprint ?? trust.trustedFingerprint)
+                ?.trim()
+                .toLowerCase();
         _setActiveDirectFrequency(hostInfo.frequencyMhz);
         _scheduleHostedDirectWatchdog();
         if (req.useReverseConnect && req.port > 0) {
@@ -618,12 +706,20 @@ class TransferCubit extends Cubit<TransferState> {
   bool _handleIncomingJoinFailed({
     required String peerId,
     String? peerFingerprint,
+    String? targetRequestId,
   }) {
-    if (!_isDirectTransferActive) return false;
+    if (!_isDirectTransferActive || _activeDirectPeerResponded) return false;
     final normalizedPeer = peerId.trim().toLowerCase();
     if (_activeDirectPeerId == null ||
         normalizedPeer.isEmpty ||
         normalizedPeer != _activeDirectPeerId) {
+      return false;
+    }
+
+    if (targetRequestId != null &&
+        targetRequestId.isNotEmpty &&
+        _activeDirectRequestId != null &&
+        targetRequestId != _activeDirectRequestId) {
       return false;
     }
 
@@ -634,8 +730,8 @@ class TransferCubit extends Cubit<TransferState> {
       }
     } else if (_activeDirectExpectedFpPrefix != null &&
         _activeDirectExpectedFpPrefix!.isNotEmpty) {
-      if (normalizedFp != null &&
-          normalizedFp.isNotEmpty &&
+      if (normalizedFp == null ||
+          normalizedFp.isEmpty ||
           !normalizedFp.startsWith(_activeDirectExpectedFpPrefix!)) {
         return false;
       }
@@ -648,6 +744,7 @@ class TransferCubit extends Cubit<TransferState> {
 
   Future<void> _sendDirectJoinFailedSignal({
     required String peerId,
+    String? targetRequestId,
     String? lanIp,
     String? sourceBleAddress,
     String? expectedPeerFingerprint,
@@ -689,6 +786,7 @@ class TransferCubit extends Cubit<TransferState> {
             localDeviceName: state.deviceName,
             localPort: _activeListenPort,
             action: 'joinFailed',
+            reverseToken: targetRequestId,
             expectedPeerFingerprint: resolvedFp,
             onVerifyPeerFingerprint:
                 (resolvedFp == null || resolvedFp.isEmpty) &&
@@ -715,6 +813,8 @@ class TransferCubit extends Cubit<TransferState> {
             bleAddress: bleAddr,
             payload: <String, dynamic>{
               'requestId': generateTransferSessionId(),
+              if (targetRequestId != null && targetRequestId.isNotEmpty)
+                'targetRequestId': targetRequestId,
               'peerId': identity.peerId,
               'peerName': state.deviceName,
               'peerFingerprint': identity.certFingerprint,
@@ -730,14 +830,18 @@ class TransferCubit extends Cubit<TransferState> {
     DirectGattLinkRequestEvent event, {
     bool cameFromLan = false,
     String? senderLanIp,
+    bool alreadyClaimedSlot = false,
   }) async {
     if (state.receiveFolder == null || event.ssid == null || event.psk == null) {
+      if (alreadyClaimedSlot) _isHandlingIncomingDirect = false;
       return;
     }
-    if (_isBusyForIncomingDirect) {
-      return;
+    if (!alreadyClaimedSlot) {
+      if (_isBusyForIncomingDirect) {
+        return;
+      }
+      _isHandlingIncomingDirect = true;
     }
-    _isHandlingIncomingDirect = true;
     bool keepDirectSession = false;
     bool shouldNotifyJoinFailed = false;
     String? expectedSenderFp;
@@ -752,11 +856,47 @@ class TransferCubit extends Cubit<TransferState> {
       }
       expectedSenderFp = event.peerFingerprint ?? trust.trustedFingerprint;
 
+      final PeerPlatform localPlatform =
+          _localRadioCaps?.localPlatform ?? DirectNativeBridge.currentPlatform();
+      // Defense-in-depth against silent Evil-Twin Wi-Fi hijacking over unsigned
+      // BLE GATT on Windows/desktop (which has no OS Wi-Fi confirmation dialog):
+      // untrusted BLE joinHost MUST originate from a peer already observed on
+      // the local BLE radar with a matching fingerprint prefix, MUST use
+      // immediate reverse-connect + reverseToken (so Windows pins the sender's
+      // TLS certificate and always restores Wi-Fi in finally, and never writes
+      // a persistent WLAN profile), while allowing legitimate Android 16 5GHz
+      // LOHS (`AndroidShare_XXXX`), Android <=9 (`DIRECT-xx-`), and hotspot SSIDs.
+      if (!cameFromLan &&
+          localPlatform != PeerPlatform.android &&
+          trust.trustedFingerprint == null) {
+        final normFp = event.peerFingerprint?.trim().toLowerCase();
+        final knownPeer = _peerRegistry.getByPeerId(event.peerId);
+        final prefix = knownPeer?.fingerprintPrefix?.trim().toLowerCase();
+        final bool validBleJoin =
+            knownPeer != null &&
+            prefix != null &&
+            prefix.isNotEmpty &&
+            event.useReverseConnect &&
+            event.reverseToken != null &&
+            event.reverseToken!.isNotEmpty &&
+            normFp != null &&
+            normFp.length == 64 &&
+            normFp.startsWith(prefix);
+        if (!validBleJoin) {
+          if (event.sourceBleAddress != null &&
+              event.sourceBleAddress!.isNotEmpty) {
+            shouldNotifyJoinFailed = true;
+          }
+          return;
+        }
+      }
+
+      await _awaitPendingDirectStop();
+      if (isClosed) return;
+
       if (!event.useReverseConnect && !state.isReceiving) {
         await startReceiver();
       }
-      final PeerPlatform localPlatform =
-          _localRadioCaps?.localPlatform ?? DirectNativeBridge.currentPlatform();
       final String joinStatus = localPlatform == PeerPlatform.android
           ? 'Tap "Connect" on the Wi-Fi prompt for ${event.peerName}...'
           : 'Joining ${directRouteLabelForFrequency(event.frequencyMhz)} from ${event.peerName}...';
@@ -797,7 +937,11 @@ class TransferCubit extends Cubit<TransferState> {
       _setActiveDirectFrequency(resolvedFreq);
       if (!event.useReverseConnect) {
         _activeHostedDirectSession = true;
-        _scheduleHostedDirectWatchdog();
+        _activeHostedDirectOwnerPeerId = event.peerId.trim().toLowerCase();
+        _activeHostedDirectOwnerFp = expectedSenderFp?.trim().toLowerCase();
+        _scheduleHostedDirectWatchdog(
+          timeout: const Duration(seconds: 35),
+        );
         keepDirectSession = true;
         return;
       }
@@ -817,6 +961,7 @@ class TransferCubit extends Cubit<TransferState> {
         expectedSenderFingerprint: expectedSenderFp,
         reverseAuthToken: event.reverseToken,
         directFrequencyMhz: resolvedFreq,
+        isPrivateDirectLink: true,
         onPeerReportedFrequency: _setActiveDirectFrequency,
         localIdentity: identity,
         onUpdate: _handleReceiverModelUpdate,
@@ -838,12 +983,13 @@ class TransferCubit extends Cubit<TransferState> {
       if (!keepDirectSession) {
         _activeDirectRouteLabel = null;
         _activeDirectFrequencyMhz = null;
-        await _directBridge.stopDirectSession();
+        await _stopDirectSessionSerialized();
       }
       if (shouldNotifyJoinFailed) {
         unawaited(
           _sendDirectJoinFailedSignal(
             peerId: event.peerId,
+            targetRequestId: event.requestId,
             lanIp: senderLanIp,
             sourceBleAddress: event.sourceBleAddress,
             expectedPeerFingerprint: expectedSenderFp,
@@ -860,9 +1006,11 @@ class TransferCubit extends Cubit<TransferState> {
     }
   }
 
-  void _scheduleHostedDirectWatchdog() {
+  void _scheduleHostedDirectWatchdog({
+    Duration timeout = const Duration(seconds: 90),
+  }) {
     _hostedDirectWatchdogTimer?.cancel();
-    _hostedDirectWatchdogTimer = Timer(const Duration(seconds: 90), () {
+    _hostedDirectWatchdogTimer = Timer(timeout, () {
       if (isClosed) return;
       if (_activeHostedDirectSession &&
           !state.isReceivingActive &&
@@ -872,9 +1020,66 @@ class TransferCubit extends Cubit<TransferState> {
     });
   }
 
-  Future<bool> _probeDirectHostClientPort(String ip, int port) async {
+  Future<void> _stopDirectSessionSerialized() {
+    final prev = _pendingDirectStopFuture;
+    final next = (prev ?? Future<void>.value())
+        .catchError((_) {})
+        .then((_) => _directBridge.stopDirectSession())
+        .catchError((_) {});
+    _pendingDirectStopFuture = next;
+    return next.whenComplete(() {
+      if (identical(_pendingDirectStopFuture, next)) {
+        _pendingDirectStopFuture = null;
+      }
+    });
+  }
+
+  Future<void> _awaitPendingDirectStop() async {
+    final pending = _pendingDirectStopFuture;
+    if (pending != null) {
+      await pending.catchError((_) {});
+    }
+  }
+
+  Future<bool> _probeDirectHostClientPort(
+    String ip,
+    int port, {
+    String? expectedFingerprint,
+    String? expectedFingerprintPrefix,
+  }) async {
+    final override = _hostedClientProberOverride;
+    if (override != null) {
+      return override(
+        ip,
+        port,
+        expectedFingerprint: expectedFingerprint,
+        expectedFingerprintPrefix: expectedFingerprintPrefix,
+      );
+    }
+    final normFp = expectedFingerprint?.trim().toLowerCase();
+    final normPrefix = expectedFingerprintPrefix?.trim().toLowerCase();
+    final bool verifyTlsIdentity =
+        (normFp != null && normFp.isNotEmpty) ||
+        (normPrefix != null && normPrefix.isNotEmpty);
     Socket? sock;
     try {
+      if (verifyTlsIdentity) {
+        final secure = await SecureSocket.connect(
+          ip,
+          port,
+          onBadCertificate: (_) => true,
+          timeout: const Duration(milliseconds: 650),
+        );
+        sock = secure;
+        final cert = secure.peerCertificate;
+        if (cert == null) return false;
+        final actualFp = DeviceIdentityService.fingerprintFromCertificate(cert)
+            .toLowerCase();
+        if (normFp != null && normFp.isNotEmpty) {
+          return actualFp == normFp;
+        }
+        return actualFp.startsWith(normPrefix!);
+      }
       sock = await Socket.connect(
         ip,
         port,
@@ -892,34 +1097,67 @@ class TransferCubit extends Cubit<TransferState> {
     required bool Function() isAborted,
     Set<String> preExistingClients = const <String>{},
     int? probePort,
+    String? expectedFingerprint,
+    String? expectedFingerprintPrefix,
     Duration timeout = const Duration(seconds: 26),
+    Duration? existingClientGrace,
   }) async {
-    final deadline = DateTime.now().add(timeout);
+    final grace = existingClientGrace ?? _existingClientProbeGrace;
+    final startedAt = DateTime.now();
+    final deadline = startedAt.add(timeout);
     while (!isClosed && !isAborted()) {
       final clients = await _directBridge.getDirectHostClients();
-      if (clients.length == 1) {
-        return clients.first;
-      }
-      if (clients.length > 1) {
+      if (clients.isNotEmpty) {
         final newClients = clients
             .where((ip) => !preExistingClients.contains(ip))
             .toList(growable: false);
         if (newClients.length == 1) {
           return newClients.first;
         }
-        final candidates = newClients.isNotEmpty ? newClients : clients;
-        if (probePort != null && probePort > 0) {
+        if (newClients.length > 1) {
+          if (probePort != null && probePort > 0) {
+            final results = await Future.wait(
+              newClients.map(
+                (ip) async => (
+                  ip: ip,
+                  ok: await _probeDirectHostClientPort(
+                    ip,
+                    probePort,
+                    expectedFingerprint: expectedFingerprint,
+                    expectedFingerprintPrefix: expectedFingerprintPrefix,
+                  ),
+                ),
+              ),
+            );
+            for (final r in results) {
+              if (r.ok) return r.ip;
+            }
+          } else {
+            return newClients.first;
+          }
+        } else if (DateTime.now().difference(startedAt) >= grace &&
+            probePort != null &&
+            probePort > 0) {
+          // Only probe pre-existing hotspot clients after giving newly-joining
+          // peers a grace window, and require TLS identity verification when
+          // expected fingerprint/prefix is known so unrelated Daphq devices
+          // never trigger a false Security Alert.
           final results = await Future.wait(
-            candidates.map(
-              (ip) async =>
-                  (ip: ip, ok: await _probeDirectHostClientPort(ip, probePort)),
+            clients.map(
+              (ip) async => (
+                ip: ip,
+                ok: await _probeDirectHostClientPort(
+                  ip,
+                  probePort,
+                  expectedFingerprint: expectedFingerprint,
+                  expectedFingerprintPrefix: expectedFingerprintPrefix,
+                ),
+              ),
             ),
           );
           for (final r in results) {
             if (r.ok) return r.ip;
           }
-        } else {
-          return candidates.first;
         }
       }
       if (DateTime.now().isAfter(deadline)) break;
@@ -941,6 +1179,7 @@ class TransferCubit extends Cubit<TransferState> {
         isAborted: () => !_activeHostedDirectSession,
         preExistingClients: preExistingClients,
         probePort: port,
+        expectedFingerprint: expectedSenderFingerprint,
       );
       if (clientIp == null ||
           isClosed ||
@@ -971,7 +1210,7 @@ class TransferCubit extends Cubit<TransferState> {
       await _stopHostedDirectSession();
     } finally {
       if (!_activeHostedDirectSession) {
-        await _directBridge.stopDirectSession();
+        await _stopDirectSessionSerialized();
         _syncDirectTransientSuppression();
       }
     }
@@ -981,12 +1220,18 @@ class TransferCubit extends Cubit<TransferState> {
     _hostedDirectWatchdogTimer?.cancel();
     _hostedDirectWatchdogTimer = null;
     if (!_activeHostedDirectSession) {
+      if (!_isDirectTransferActive && !_isHandlingIncomingDirect) {
+        _activeDirectRouteLabel = null;
+        _activeDirectFrequencyMhz = null;
+      }
       return;
     }
     _activeHostedDirectSession = false;
+    _activeHostedDirectOwnerPeerId = null;
+    _activeHostedDirectOwnerFp = null;
     _activeDirectRouteLabel = null;
     _activeDirectFrequencyMhz = null;
-    await _directBridge.stopDirectSession();
+    await _stopDirectSessionSerialized();
     _syncDirectTransientSuppression();
   }
 
@@ -994,40 +1239,87 @@ class TransferCubit extends Cubit<TransferState> {
     DirectGattLinkRequestEvent event,
   ) async {
     if (state.receiveFolder == null) return;
-    if (isClosed ||
-        state.isTransferring ||
-        state.isReceivingActive ||
-        state.isDirectLinkConnecting ||
-        _isStartingHostedDirect) {
+    if (_isBusyForIncomingDirect) {
       return;
     }
-    final normalizedPeerId = event.peerId.trim().toLowerCase();
-    final trusted = normalizedPeerId.isNotEmpty
-        ? await _trustedDevicesService.getDevice(normalizedPeerId)
-        : null;
-    if (trusted != null &&
-        event.peerFingerprint != null &&
-        event.peerFingerprint!.trim().isNotEmpty &&
-        trusted.certFingerprint.trim().toLowerCase() !=
-            event.peerFingerprint!.trim().toLowerCase()) {
-      return;
-    }
-
+    // Claim host-start lock synchronously before awaiting trust lookup.
     _isStartingHostedDirect = true;
     _hostedDirectWatchdogTimer?.cancel();
     _syncDirectTransientSuppression();
     try {
+      final normalizedPeerId = event.peerId.trim().toLowerCase();
+      final trusted = normalizedPeerId.isNotEmpty
+          ? await _trustedDevicesService.getDevice(normalizedPeerId)
+          : null;
+      if (trusted != null &&
+          event.peerFingerprint != null &&
+          event.peerFingerprint!.trim().isNotEmpty &&
+          trusted.certFingerprint.trim().toLowerCase() !=
+              event.peerFingerprint!.trim().toLowerCase()) {
+        return;
+      }
+
+      await _awaitPendingDirectStop();
+      if (isClosed) return;
+
       if (!state.isReceiving) {
         await startReceiver();
       }
+      final senderPeer = _peerRegistry.getByPeerId(event.peerId);
+      final bool senderCanHost5g =
+          senderPeer != null && senderPeer.caps.direct5gHostCapable;
       final hostInfo = await _directBridge.startDirectHost(
         prefer5Ghz: true,
         stableTag: _stableDirectSsidTag,
+        allow24GhzFallback: !senderCanHost5g,
       );
       if (hostInfo == null) {
+        if (senderCanHost5g) {
+          final updatedCaps =
+              _localRadioCaps?.copyWith(canHostDirect5g: false);
+          _localRadioCaps = updatedCaps;
+          if (updatedCaps != null) {
+            unawaited(
+              _applyLocalCapabilities(
+                updatedCaps,
+                restartBleIfNeeded: false,
+              ),
+            );
+          }
+        }
+        final bleAddr =
+            (senderPeer?.bleAddress != null &&
+                    senderPeer!.bleAddress!.isNotEmpty)
+                ? senderPeer.bleAddress
+                : event.sourceBleAddress;
+        if (bleAddr != null && bleAddr.isNotEmpty) {
+          final identity =
+              _localIdentity ?? await _identityService.loadOrCreate();
+          _localIdentity = identity;
+          unawaited(
+            _directBridge.exchangeGattLink(
+              bleAddress: bleAddr,
+              payload: <String, dynamic>{
+                'requestId': event.requestId,
+                'peerId': identity.peerId,
+                'peerName': state.deviceName,
+                'peerFingerprint': identity.certFingerprint,
+                'action': 'hostFailed',
+                'error': senderCanHost5g
+                    ? 'direct5gUnsupported'
+                    : 'directHostFailed',
+              },
+            ),
+          );
+        }
         return;
       }
       _activeHostedDirectSession = true;
+      _activeHostedDirectOwnerPeerId = normalizedPeerId;
+      _activeHostedDirectOwnerFp =
+          (event.peerFingerprint ?? trusted?.certFingerprint)
+              ?.trim()
+              .toLowerCase();
       _setActiveDirectFrequency(hostInfo.frequencyMhz);
 
       final peer = _peerRegistry.getByPeerId(event.peerId);
@@ -1217,7 +1509,7 @@ class TransferCubit extends Cubit<TransferState> {
       } catch (_) {}
     }
 
-    if (defaultPath != null) {
+    if (defaultPath != null && state.receiveFolder == null) {
       setReceiveFolder(defaultPath, saveToPrefs: false);
       startReceiver();
     }
@@ -1265,10 +1557,17 @@ class TransferCubit extends Cubit<TransferState> {
       if (validPaths.isNotEmpty) {
         final updatedDirs = Map<String, bool>.from(state.selectedPathsIsDir)
           ..addAll(newDirs);
+        final bool dismissIdleProgress =
+            state.showProgressView &&
+            !state.isTransferring &&
+            !state.isReceivingActive;
         _safeEmit(
           state.copyWith(
             selectedPaths: {...state.selectedPaths, ...validPaths}.toList(),
             selectedPathsIsDir: updatedDirs,
+            showProgressView: dismissIdleProgress ? false : state.showProgressView,
+            model: dismissIdleProgress ? TransferModel(status: '') : state.model,
+            canRetryLastSend: dismissIdleProgress ? false : state.canRetryLastSend,
           ),
         );
       }
@@ -1277,6 +1576,13 @@ class TransferCubit extends Cubit<TransferState> {
     } finally {
       _safeEmit(state.copyWith(isAddingFiles: false));
     }
+  }
+
+  /// Toggles the file-preparing indicator while Android's native share stream
+  /// is copying shared media into the temporary cache.
+  void setExternalShareAdding(bool adding) {
+    if (isClosed || state.isAddingFiles == adding) return;
+    _safeEmit(state.copyWith(isAddingFiles: adding));
   }
 
   void _onReceiveTaskData(dynamic message) {
@@ -1458,6 +1764,7 @@ class TransferCubit extends Cubit<TransferState> {
 
   void stopReceiver({String? reason}) {
     _receiverSessionSeq++;
+    _receiveCancelGeneration++;
     _receiver.stop(reason: reason);
     unawaited(_stopHostedDirectSession());
     discoveryService.triggerBroadcast(
@@ -1491,8 +1798,9 @@ class TransferCubit extends Cubit<TransferState> {
   }
 
   void _handleReceiverModelUpdate(TransferModel model) {
-    // Capture phase and Direct route label synchronously before async queue
-    // or session teardown clears active Direct state prior to UI emission.
+    // Capture phase, cancel generation, and Direct route label synchronously
+    // before async queue or session teardown clears active Direct state.
+    final int capturedCancelGen = _receiveCancelGeneration;
     final TransferPhase phase = model.phase != TransferPhase.idle
         ? model.phase
         : _receiver.currentPhase;
@@ -1508,10 +1816,26 @@ class TransferCubit extends Cubit<TransferState> {
           phase == TransferPhase.receiving ||
           phase == TransferPhase.finalizing;
 
-      final bool wasActive = state.isReceivingActive;
+      // Drop stale pre-cancel receiving frames so cancelReceiving() never
+      // bounces back to isReceivingActive: true after the user cancelled.
+      if (capturedCancelGen != _receiveCancelGeneration && isBusy) {
+        return;
+      }
 
-      // Write log when transitioning from busy to idle (serialized cleanly)
-      if (wasActive && !isBusy) {
+      if (isBusy) {
+        _pendingCancelledReceiveHistoryLog = false;
+      }
+
+      final bool wasActive = state.isReceivingActive;
+      final bool shouldLogCancelledReceive =
+          _pendingCancelledReceiveHistoryLog &&
+          phase == TransferPhase.cancelled;
+
+      // Write log when transitioning from busy to idle (serialized cleanly),
+      // including user-cancelled receives where cancelReceiving() already
+      // cleared isReceivingActive synchronously.
+      if ((wasActive || shouldLogCancelledReceive) && !isBusy) {
+        _pendingCancelledReceiveHistoryLog = false;
         unawaited(_stopHostedDirectSession());
         final String status = phase == TransferPhase.done
             ? "success"
@@ -1802,7 +2126,12 @@ class TransferCubit extends Cubit<TransferState> {
               onRequestAuthV2: _authorizeIncomingTransfer,
               onDirectControlRequest: _handleDirectControlRequest,
               directFrequencyProvider: () => _activeDirectFrequencyMhz,
+              isPrivateDirectLinkProvider: () =>
+                  _activeHostedDirectSession ||
+                  _isHandlingIncomingDirect ||
+                  _isDirectTransferActive,
               onPeerReportedFrequency: _setActiveDirectFrequency,
+              isBusyProvider: () => state.isTransferring || _isPreparingSend,
               onDone: () {
                 if (myRxToken != _receiverSessionSeq || isClosed) return;
                 _handleReceiverTransferDone(isServerExit: true);
@@ -1915,9 +2244,19 @@ class TransferCubit extends Cubit<TransferState> {
       final newList = newPathsSet.toList();
       final updatedDirs = Map<String, bool>.from(state.selectedPathsIsDir)
         ..addAll(newDirs);
+      final bool dismissIdleProgress =
+          state.showProgressView &&
+          !state.isTransferring &&
+          !state.isReceivingActive;
 
       _safeEmit(
-        state.copyWith(selectedPaths: newList, selectedPathsIsDir: updatedDirs),
+        state.copyWith(
+          selectedPaths: newList,
+          selectedPathsIsDir: updatedDirs,
+          showProgressView: dismissIdleProgress ? false : state.showProgressView,
+          model: dismissIdleProgress ? TransferModel(status: '') : state.model,
+          canRetryLastSend: dismissIdleProgress ? false : state.canRetryLastSend,
+        ),
       );
     } catch (_) {
     } finally {
@@ -1940,10 +2279,13 @@ class TransferCubit extends Cubit<TransferState> {
 
   void clearSelection() {
     _sessionRevision++;
+    _lastAttemptedSendPaths = null;
+    _lastAttemptedSendPeer = null;
+    _lastAttemptedTargetIp = null;
     if (Platform.isAndroid) {
       NativeShareService.cancel();
     }
-    _safeEmit(state.copyWith(clearSelection: true));
+    _safeEmit(state.copyWith(clearSelection: true, canRetryLastSend: false));
   }
 
   Future<void> pickItems(FileType type) async {
@@ -1996,9 +2338,18 @@ class TransferCubit extends Cubit<TransferState> {
     _safeEmit(state.copyWith(isAddingFiles: true));
     try {
       final uri = await FilePicker.pickDirectory();
-      final path = resolvePickedDirectoryPath(uri);
-      if (path != null) {
-        await addSelectedPaths([path]);
+      if (uri != null) {
+        final path = resolvePickedDirectoryPath(uri);
+        if (path == null || !Directory(path).existsSync()) {
+          _safeEmit(
+            state.copyWith(
+              errorMessage:
+                  "This folder can't be accessed directly. Please choose a local folder on device storage.",
+            ),
+          );
+        } else {
+          await addSelectedPaths([path]);
+        }
       }
     } catch (e) {
       _safeEmit(state.copyWith(errorMessage: "Error picking folder: $e"));
@@ -2015,6 +2366,7 @@ class TransferCubit extends Cubit<TransferState> {
     final trimmedTarget = state.targetIp.trim();
     if (itemsToSend.isEmpty ||
         state.isTransferring ||
+        state.isReceivingActive ||
         _isPreparingSend ||
         trimmedTarget.isEmpty) {
       return;
@@ -2053,7 +2405,10 @@ class TransferCubit extends Cubit<TransferState> {
 
   Future<void> sendToPeer(UnifiedPeer peer, {List<String>? paths}) async {
     final itemsToSend = paths ?? state.selectedPaths;
-    if (itemsToSend.isEmpty || state.isTransferring || _isPreparingSend) {
+    if (itemsToSend.isEmpty ||
+        state.isTransferring ||
+        state.isReceivingActive ||
+        _isPreparingSend) {
       return;
     }
     final displayTarget =
@@ -2063,6 +2418,27 @@ class TransferCubit extends Cubit<TransferState> {
       itemsToSend: itemsToSend,
       targetIp: displayTarget,
       peer: peer,
+    );
+  }
+
+  /// Retries the most recently failed/cancelled outgoing transfer in 1 tap.
+  Future<void> retryLastSend() async {
+    final retryPaths = _lastAttemptedSendPaths;
+    final retryPeer = _lastAttemptedSendPeer;
+    final retryIp = _lastAttemptedTargetIp;
+    if (retryPaths == null ||
+        retryPaths.isEmpty ||
+        retryPeer == null ||
+        state.isTransferring ||
+        state.isReceivingActive ||
+        _isPreparingSend) {
+      return;
+    }
+    final freshPeer = _peerRegistry.getByPeerId(retryPeer.peerId) ?? retryPeer;
+    await _executeSend(
+      itemsToSend: List<String>.from(retryPaths),
+      targetIp: freshPeer.lanIp ?? retryIp ?? state.targetIp,
+      peer: freshPeer,
     );
   }
 
@@ -2096,21 +2472,35 @@ class TransferCubit extends Cubit<TransferState> {
     required String targetIp,
     required UnifiedPeer peer,
   }) async {
-    if (_isPreparingSend || state.isTransferring) return;
+    if (_isPreparingSend || state.isTransferring || state.isReceivingActive) {
+      return;
+    }
     final int mySendToken = ++_sendSessionToken;
     _isPreparingSend = true;
     try {
       if (!await _prepareRequirements() ||
           isClosed ||
-          mySendToken != _sendSessionToken) {
+          mySendToken != _sendSessionToken ||
+          state.isReceivingActive) {
         return;
       }
     } finally {
       _isPreparingSend = false;
     }
 
+    TransferPhase lastSenderPhase = TransferPhase.analyzing;
+    TransferModel lastSenderModel = TransferModel(
+      status: 'Preparing transfer...',
+      phase: TransferPhase.analyzing,
+    );
+    _lastAttemptedSendPaths = List<String>.from(itemsToSend);
+    _lastAttemptedSendPeer = peer;
+    _lastAttemptedTargetIp = targetIp;
+
     void onTokenizedSenderUpdate(TransferModel model) {
       if (mySendToken != _sendSessionToken || isClosed) return;
+      lastSenderPhase = model.phase;
+      lastSenderModel = model;
       _handleSenderModelUpdate(model);
     }
 
@@ -2119,11 +2509,9 @@ class TransferCubit extends Cubit<TransferState> {
         isTransferring: true,
         isLastTransferIncoming: false,
         showProgressView: true,
+        canRetryLastSend: false,
         clearFeedback: true,
-        model: TransferModel(
-          status: 'Preparing transfer...',
-          phase: TransferPhase.analyzing,
-        ),
+        model: lastSenderModel,
       ),
     );
 
@@ -2206,9 +2594,13 @@ class TransferCubit extends Cubit<TransferState> {
 
       if (plan.strategy == LinkExecutionStrategy.lanTriggeredDirectP2p ||
           plan.strategy == LinkExecutionStrategy.bleTriggeredDirectP2p) {
+        await _awaitPendingDirectStop();
+        if (mySendToken != _sendSessionToken || isClosed) return;
         directSessionStarted = true;
         _isDirectTransferActive = true;
         _activeDirectJoinFailed = false;
+        _activeDirectPeerResponded = false;
+        _activeDirectRequestId = null;
         _activeDirectPeerId = peer.peerId.trim().toLowerCase();
         _activeDirectExpectedFp = peer.certFingerprint?.trim().toLowerCase();
         _activeDirectExpectedFpPrefix =
@@ -2235,6 +2627,7 @@ class TransferCubit extends Cubit<TransferState> {
                   (model.phase == TransferPhase.waitingAuth &&
                       model.status.contains(' to accept'))) {
                 peerResponded = true;
+                _activeDirectPeerResponded = true;
               }
               if ((model.phase == TransferPhase.failed ||
                       model.phase == TransferPhase.cancelled) &&
@@ -2261,7 +2654,7 @@ class TransferCubit extends Cubit<TransferState> {
               peerResponded &&
               ((directError is TransferSendException &&
                       directError.phase == TransferPhase.cancelled) ||
-                  state.model.phase == TransferPhase.cancelled);
+                  lastSenderPhase == TransferPhase.cancelled);
           final bool cancelled =
               userCancelled || rejectedOrCancelledAfterResponse;
           final bool hasLanFallback = peer.hasLan || initialLanIp != null;
@@ -2276,10 +2669,12 @@ class TransferCubit extends Cubit<TransferState> {
           _activeDirectRouteLabel = null;
           _activeDirectFrequencyMhz = null;
           _activeDirectJoinFailed = false;
+          _activeDirectPeerResponded = false;
+          _activeDirectRequestId = null;
           _activeDirectPeerId = null;
           _activeDirectExpectedFp = null;
           _activeDirectExpectedFpPrefix = null;
-          await _directBridge.stopDirectSession();
+          await _stopDirectSessionSerialized();
           directSessionStarted = false;
           _isDirectTransferActive = false;
           _syncDirectTransientSuppression();
@@ -2371,7 +2766,16 @@ class TransferCubit extends Cubit<TransferState> {
       }
 
       if (mySendToken == _sendSessionToken && !isClosed) {
-        _safeEmit(state.copyWith(isTransferring: false, clearFeedback: true));
+        _lastAttemptedSendPaths = null;
+        _lastAttemptedSendPeer = null;
+        _lastAttemptedTargetIp = null;
+        _safeEmit(
+          state.copyWith(
+            isTransferring: false,
+            canRetryLastSend: false,
+            clearFeedback: true,
+          ),
+        );
       }
 
       if (mySendToken == _sendSessionToken) {
@@ -2395,7 +2799,7 @@ class TransferCubit extends Cubit<TransferState> {
     } catch (e) {
       final TransferPhase terminalPhase = e is TransferSendException
           ? e.phase
-          : (state.model.phase == TransferPhase.cancelled
+          : (lastSenderPhase == TransferPhase.cancelled
                 ? TransferPhase.cancelled
                 : TransferPhase.failed);
       final String status =
@@ -2431,19 +2835,24 @@ class TransferCubit extends Cubit<TransferState> {
       }
 
       if (mySendToken == _sendSessionToken && !isClosed) {
-        final TransferModel nextModel = state.model.phase == terminalPhase
-            ? state.model
+        final TransferModel nextModel = lastSenderPhase == terminalPhase
+            ? lastSenderModel
             : TransferModel(
                 status: errorMsg,
-                transferred: state.model.transferred,
-                totalSize: state.model.totalSize,
-                progress: state.model.progress,
-                fileName: state.model.fileName,
+                transferred: lastSenderModel.transferred,
+                totalSize: lastSenderModel.totalSize,
+                progress: lastSenderModel.progress,
+                fileName: lastSenderModel.fileName,
                 phase: terminalPhase,
               );
+        final bool retryable =
+            _lastAttemptedSendPaths != null &&
+            _lastAttemptedSendPaths!.isNotEmpty &&
+            _lastAttemptedSendPeer != null;
         _safeEmit(
           state.copyWith(
             isTransferring: false,
+            canRetryLastSend: retryable,
             errorMessage: terminalPhase == TransferPhase.failed &&
                     !state.showProgressView
                 ? errorMsg
@@ -2455,14 +2864,17 @@ class TransferCubit extends Cubit<TransferState> {
     } finally {
       if (mySendToken == _sendSessionToken) {
         _activeDirectRouteLabel = null;
+        _activeDirectFrequencyMhz = null;
         _activeDirectJoinFailed = false;
+        _activeDirectPeerResponded = false;
+        _activeDirectRequestId = null;
         _activeDirectPeerId = null;
         _activeDirectExpectedFp = null;
         _activeDirectExpectedFpPrefix = null;
         _isDirectTransferActive = false;
         await _syncTransferIsolation(sending: false);
         if (directSessionStarted) {
-          await _directBridge.stopDirectSession();
+          await _stopDirectSessionSerialized();
         }
         _syncDirectTransientSuppression();
         _safeEmit(
@@ -2588,6 +3000,7 @@ class TransferCubit extends Cubit<TransferState> {
     }
 
     final reqId = generateTransferSessionId();
+    _activeDirectRequestId = reqId;
     String? verifiedFingerprint = peer.certFingerprint;
 
     bool matchesPinnedOrPrefix(String fp) {
@@ -2651,10 +3064,11 @@ class TransferCubit extends Cubit<TransferState> {
             ),
           );
         }
-        if (localCaps.localPlatform != PeerPlatform.android ||
-            peer.platform != PeerPlatform.windows) {
-          useReverseConnect = false;
-        }
+        useReverseConnect = SmartLinkEvaluator.resolveUseReverseConnect(
+          localHostsGo: false,
+          localPlatform: localCaps.localPlatform,
+          peerPlatform: peer.platform,
+        );
         return false;
       } else if (hostInfo == null) {
         throw 'Could not start a direct Wi-Fi connection on this device.';
@@ -2709,6 +3123,12 @@ class TransferCubit extends Cubit<TransferState> {
                 ),
               );
               signaled = lanResp['ok'] == true;
+              final echoedReqId = lanResp['requestId'] as String?;
+              if (signaled &&
+                  echoedReqId != null &&
+                  echoedReqId.isNotEmpty) {
+                _activeDirectRequestId = echoedReqId;
+              }
             } catch (e) {
               if (e is HandshakeException || e is TlsException) rethrow;
               signaled = false;
@@ -2809,6 +3229,7 @@ class TransferCubit extends Cubit<TransferState> {
           onVerifyPeerFingerprint: (actualFp) =>
               verifyPeerCert(actualFp, pendingJoin: joinHostDone),
           directFrequencyProvider: () => _activeDirectFrequencyMhz,
+          isPrivateDirectLinkProvider: () => true,
           onPeerReportedFrequency: _setActiveDirectFrequency,
           onUpdate: onUpdate,
         );
@@ -2832,6 +3253,8 @@ class TransferCubit extends Cubit<TransferState> {
               _sendSessionToken != activeSendToken || _activeDirectJoinFailed,
           preExistingClients: preExistingClients,
           probePort: targetPeerPort,
+          expectedFingerprint: verifiedFingerprint,
+          expectedFingerprintPrefix: peer.fingerprintPrefix,
         );
         if (clientIp == null) {
           throw _activeDirectJoinFailed
@@ -2852,6 +3275,7 @@ class TransferCubit extends Cubit<TransferState> {
           parallelStreams: plan.parallelStreams,
           onVerifyPeerFingerprint: (actualFp) => verifyPeerCert(actualFp),
           directFrequencyProvider: () => _activeDirectFrequencyMhz,
+          isPrivateDirectLinkProvider: () => true,
           onPeerReportedFrequency: _setActiveDirectFrequency,
           onUpdate: onUpdate,
         );
@@ -2908,7 +3332,7 @@ class TransferCubit extends Cubit<TransferState> {
                       return true;
                     }
                   : null,
-              reverseConnect: plan.useReverseConnect,
+              reverseConnect: useReverseConnect,
               reverseToken: reverseToken,
               connectTimeout: const Duration(seconds: 4),
               responseTimeout: const Duration(seconds: 22),
@@ -2963,7 +3387,7 @@ class TransferCubit extends Cubit<TransferState> {
               'peerFingerprint': identity.certFingerprint,
               'action': 'startHostAndWait',
               'port': listenPort,
-              'reverseConnect': plan.useReverseConnect,
+              'reverseConnect': useReverseConnect,
               'reverseToken': ?reverseToken,
             },
           );
@@ -3079,6 +3503,7 @@ class TransferCubit extends Cubit<TransferState> {
         onVerifyPeerFingerprint: (actualFp) =>
             verifyPeerCert(actualFp, pendingJoin: joinDone),
         directFrequencyProvider: () => _activeDirectFrequencyMhz,
+        isPrivateDirectLinkProvider: () => true,
         onPeerReportedFrequency: _setActiveDirectFrequency,
         onUpdate: onUpdate,
       );
@@ -3098,10 +3523,11 @@ class TransferCubit extends Cubit<TransferState> {
           (errStr.contains('direct5gUnsupported') ||
               errStr.contains('directHostFailed'))) {
         _peersLackingDirect5gHost.add(peer.peerId);
-        if (localCaps.localPlatform == PeerPlatform.android &&
-            peer.platform == PeerPlatform.windows) {
-          useReverseConnect = true;
-        }
+        useReverseConnect = SmartLinkEvaluator.resolveUseReverseConnect(
+          localHostsGo: true,
+          localPlatform: localCaps.localPlatform,
+          peerPlatform: peer.platform,
+        );
         await runLocalHostDirectTransfer(allowFallbackToPeer: false);
         return;
       }
@@ -3124,6 +3550,7 @@ class TransferCubit extends Cubit<TransferState> {
       parallelStreams: plan.parallelStreams,
       onVerifyPeerFingerprint: (actualFp) => verifyPeerCert(actualFp),
       directFrequencyProvider: () => _activeDirectFrequencyMhz,
+      isPrivateDirectLinkProvider: () => true,
       onPeerReportedFrequency: _setActiveDirectFrequency,
       onUpdate: onUpdate,
     );
@@ -3185,17 +3612,24 @@ class TransferCubit extends Cubit<TransferState> {
     _activeDirectRouteLabel = null;
     _activeDirectFrequencyMhz = null;
     _activeDirectJoinFailed = false;
+    _activeDirectPeerResponded = false;
+    _activeDirectRequestId = null;
     _activeDirectPeerId = null;
     _activeDirectExpectedFp = null;
     _activeDirectExpectedFpPrefix = null;
     _isDirectTransferActive = false;
-    _directBridge.stopDirectSession();
+    unawaited(_stopDirectSessionSerialized());
     discoveryService.setTransientStatusSuppressed(false);
     unawaited(_syncTransferIsolation(sending: false));
+    final bool retryable =
+        _lastAttemptedSendPaths != null &&
+        _lastAttemptedSendPaths!.isNotEmpty &&
+        _lastAttemptedSendPeer != null;
     _safeEmit(
       state.copyWith(
         isTransferring: false,
         isDirectLinkConnecting: false,
+        canRetryLastSend: retryable,
         clearDirectLinkStatus: true,
         clearFeedback: true,
         model: TransferModel(
@@ -3227,6 +3661,10 @@ class TransferCubit extends Cubit<TransferState> {
   }
 
   void cancelReceiving({String? reason}) {
+    _receiveCancelGeneration++;
+    if (state.isReceivingActive) {
+      _pendingCancelledReceiveHistoryLog = true;
+    }
     _receiver.cancelActiveTransfer(reason: reason);
     unawaited(
       _receiver.waitForPendingRejection().whenComplete(() {
@@ -3244,6 +3682,7 @@ class TransferCubit extends Cubit<TransferState> {
     }
     _safeEmit(
       state.copyWith(
+        isReceivingActive: false,
         clearFeedback: true,
         clearAuthRequest: true,
         model: TransferModel(
@@ -3297,16 +3736,22 @@ class TransferCubit extends Cubit<TransferState> {
   }
 
   void dismissProgress() {
-    // Only clear outgoing selection / Android share cache when dismissing an
-    // outgoing transfer — never wipe queued outgoing files when dismissing an
-    // incoming receive.
-    if (!state.isLastTransferIncoming) {
-      clearSelection();
+    // Only clear Android share cache when dismissing an outgoing transfer that
+    // has NO newly queued outgoing files (never wipe files shared/selected while
+    // the previous transfer's completion screen was visible!).
+    _lastAttemptedSendPaths = null;
+    _lastAttemptedSendPeer = null;
+    _lastAttemptedTargetIp = null;
+    if (!state.isLastTransferIncoming && state.selectedPaths.isEmpty) {
+      if (Platform.isAndroid) {
+        NativeShareService.cancel();
+      }
     }
 
     _safeEmit(
       state.copyWith(
         showProgressView: false,
+        canRetryLastSend: false,
         model: TransferModel(
           status: "",
           transferred: 0,

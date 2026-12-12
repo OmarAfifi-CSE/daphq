@@ -69,6 +69,7 @@ class TransferState {
   final Map<String, bool> selectedPathsIsDir;
   final bool isAddingFiles;
   final bool isLocatingFolder;
+  final bool canRetryLastSend;
 
   TransferState({
     required this.model,
@@ -98,6 +99,7 @@ class TransferState {
     this.selectedPathsIsDir = const {},
     this.isAddingFiles = false,
     this.isLocatingFolder = true,
+    this.canRetryLastSend = false,
   }) : targetIp = targetIp ?? AppConstants.defaultTargetIp;
 
   TransferState copyWith({
@@ -128,6 +130,7 @@ class TransferState {
     Map<String, bool>? selectedPathsIsDir,
     bool? isAddingFiles,
     bool? isLocatingFolder,
+    bool? canRetryLastSend,
     bool clearFeedback = false,
     bool clearAuthRequest = false,
     bool clearSelection = false,
@@ -180,6 +183,7 @@ class TransferState {
           : (selectedPathsIsDir ?? this.selectedPathsIsDir),
       isAddingFiles: isAddingFiles ?? this.isAddingFiles,
       isLocatingFolder: isLocatingFolder ?? this.isLocatingFolder,
+      canRetryLastSend: canRetryLastSend ?? this.canRetryLastSend,
     );
   }
 }

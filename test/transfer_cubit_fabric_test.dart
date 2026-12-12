@@ -35,6 +35,7 @@ class _FakeDirectNativeBridge extends DirectNativeBridge {
   String? lastStableTag;
   bool? lastAllow24GhzFallback;
   int startDirectHostCalls = 0;
+  int connectClientCalls = 0;
   final List<bool> powerLockCalls = <bool>[];
   DirectHostInfo? hostToReturn = const DirectHostInfo(
     ssid: 'DIRECT-DQ-TEST',
@@ -94,7 +95,10 @@ class _FakeDirectNativeBridge extends DirectNativeBridge {
     required String psk,
     int? frequencyMhz,
     String? expectedGatewayIp,
-  }) async => clientToReturn;
+  }) async {
+    connectClientCalls++;
+    return clientToReturn;
+  }
 
   @override
   Future<Map<String, dynamic>?> exchangeGattLink({
@@ -133,6 +137,7 @@ class _FakeSenderController extends SenderController {
   String? lastExpectedFingerprint;
   String? Function()? lastExpectedFingerprintProvider;
   int? Function()? lastDirectFrequencyProvider;
+  int? lastObservedDirectFrequency;
   String? lastReverseAuthToken;
   int callCount = 0;
   int cancelCount = 0;
@@ -161,6 +166,7 @@ class _FakeSenderController extends SenderController {
     Duration reverseConnectTimeout = const Duration(seconds: 30),
     void Function(int boundPort)? onReverseListening,
     int? Function()? directFrequencyProvider,
+    bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
   }) async {
@@ -173,6 +179,7 @@ class _FakeSenderController extends SenderController {
     lastExpectedFingerprint = expectedPeerFingerprint;
     lastExpectedFingerprintProvider = expectedPeerFingerprintProvider;
     lastDirectFrequencyProvider = directFrequencyProvider;
+    lastObservedDirectFrequency = directFrequencyProvider?.call();
     lastReverseAuthToken = reverseAuthToken;
 
     if (onSendWithUpdate != null) {
@@ -254,7 +261,9 @@ class _FakeReceiverController extends ReceiverController {
     Future<Map<String, dynamic>> Function(DirectControlRequest request)?
         onDirectControlRequest,
     int? Function()? directFrequencyProvider,
+    bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
+    bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
   }) async {
     lastTlsContext = tlsContext;
@@ -288,6 +297,7 @@ class _FakeReceiverController extends ReceiverController {
     DeviceIdentity? localIdentity,
     Future<int?> Function()? freeBytesProvider,
     int? directFrequencyMhz,
+    bool isPrivateDirectLink = false,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     int maxParallelStreams = 4,
     void Function()? onDone,
@@ -336,6 +346,7 @@ void main() {
 
   setUp(() async {
     tempDir = await Directory.systemTemp.createTemp('daphq_cubit_fabric_');
+    HistoryService.directoryProvider = () async => tempDir;
     identityService = DeviceIdentityService(directoryProvider: () async => tempDir);
     trustedService = TrustedDevicesService(directoryProvider: () async => tempDir);
     fakeBridge = _FakeDirectNativeBridge();
@@ -346,6 +357,7 @@ void main() {
   });
 
   tearDown(() async {
+    HistoryService.directoryProvider = null;
     fakeBridge.dispose();
     registry.dispose();
     discovery.dispose();
@@ -354,7 +366,11 @@ void main() {
     }
   });
 
-  TransferCubit buildCubit({DirectControlSenderFn? directControlSender}) {
+  TransferCubit buildCubit({
+    DirectControlSenderFn? directControlSender,
+    HostedClientProberFn? hostedClientProber,
+    Duration existingClientProbeGrace = const Duration(seconds: 3),
+  }) {
     return TransferCubit(
       sender: fakeSender,
       receiver: fakeReceiver,
@@ -364,6 +380,8 @@ void main() {
       directBridge: fakeBridge,
       peerRegistry: registry,
       directControlSender: directControlSender,
+      hostedClientProber: hostedClientProber,
+      existingClientProbeGrace: existingClientProbeGrace,
       autoStart: false,
     );
   }
@@ -1095,7 +1113,11 @@ void main() {
     expect(fakeSender.lastTargetIp, '192.168.43.1');
     expect(fakeSender.lastUseTls, isTrue);
     expect(fakeSender.lastParallelStreams, 4);
-    expect(fakeSender.lastDirectFrequencyProvider?.call(), 5200);
+    expect(fakeSender.lastObservedDirectFrequency, 5200);
+    // Regression check: _activeDirectFrequencyMhz must be cleared in finally
+    // after the Direct transfer completes so subsequent Router LAN transfers
+    // never inherit stale Direct link state.
+    expect(fakeSender.lastDirectFrequencyProvider?.call(), isNull);
     expect(cubit.state.model.routeLabel, 'Direct 5GHz Wi-Fi');
     expect(fakeBridge.stopDirectCalled, isTrue);
   });
@@ -1273,7 +1295,6 @@ void main() {
         hostIp: '192.168.137.1',
         frequencyMhz: 0,
       );
-      fakeBridge.hostClientsToReturn = const ['192.168.137.77'];
 
       final controlCalls = <Map<String, dynamic>>[];
       final txCubit = buildCubit(
@@ -1300,6 +1321,9 @@ void main() {
             'reverseConnect': reverseConnect,
             'frequencyMhz': frequencyMhz,
           });
+          if (action == 'joinHost') {
+            fakeBridge.hostClientsToReturn = const ['192.168.137.77'];
+          }
           return <String, dynamic>{'ok': true, 'fp': remoteFp};
         },
       );
@@ -2711,7 +2735,6 @@ void main() {
       hostIp: '192.168.137.1',
       frequencyMhz: 5200,
     );
-    fakeBridge.hostClientsToReturn = const ['192.168.137.55'];
 
     final androidPeer = UnifiedPeer(
       peerId: 'android-peer-no5g-flip',
@@ -2755,6 +2778,9 @@ void main() {
             'ok': false,
             'error': 'direct5gUnsupported',
           };
+        }
+        if (action == 'joinHost') {
+          fakeBridge.hostClientsToReturn = const ['192.168.137.55'];
         }
         return <String, dynamic>{'ok': true};
       },
@@ -3239,5 +3265,547 @@ void main() {
     expect(cubit.state.selectedPaths, equals([sampleFile.path]));
     expect(cubit.state.selectedPathsIsDir.containsKey(subDir.path), isFalse);
     expect(cubit.state.selectedPathsIsDir[sampleFile.path], isFalse);
+  });
+
+  test('same-OS Android->Android local-host to peer-host fallback sends reverseConnect=false (not stale plan.useReverseConnect)', () async {
+    final sampleFile = File('${tempDir.path}/same_os_flip1.txt')..writeAsStringSync('flip1');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+    // Local 5GHz host fails -> must flip to peer host with reverseConnect=false.
+    fakeBridge.hostToReturn = null;
+    fakeBridge.clientToReturn = const DirectClientConnection(
+      localIp: '192.168.49.2',
+      gatewayIp: '192.168.49.1',
+      frequencyMhz: 5200,
+    );
+
+    // Choose peerId > localPeerId (zzzz...) so SmartLinkEvaluator starts with
+    // shouldLocalHostDirectGroup = true AND plan.useReverseConnect = true.
+    final androidPeer = UnifiedPeer(
+      peerId: 'zzzzzzzzzzzzzzzz',
+      name: 'OtherAndroid',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.90',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    bool? observedStartHostReverseConnect;
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 22),
+      }) async {
+        if (action == 'startHostAndWait') {
+          observedStartHostReverseConnect = reverseConnect;
+          return <String, dynamic>{
+            'ok': true,
+            'ssid': 'DIRECT-DQ-OTHER',
+            'psk': 'pass12345',
+            'hostIp': '192.168.49.1',
+            'port': 62004,
+            'frequencyMhz': 5200,
+          };
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'LocalAndroid');
+
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
+
+    expect(observedStartHostReverseConnect, isFalse);
+    expect(fakeSender.lastListenReverse, isFalse);
+    expect(cubit.state.model.phase, TransferPhase.done);
+  });
+
+  test('same-OS Android->Android peer-host to local-host fallback enables reverseConnect=true instead of hanging on empty hostClients', () async {
+    final sampleFile = File('${tempDir.path}/same_os_flip2.txt')..writeAsStringSync('flip2');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-LOCAL',
+      psk: 'local5gpass',
+      hostIp: '192.168.49.1',
+      frequencyMhz: 5200,
+    );
+    // Android always returns [] from getDirectHostClients().
+    fakeBridge.hostClientsToReturn = const [];
+
+    // Choose peerId < localPeerId (0000...) so SmartLinkEvaluator starts with
+    // shouldLocalHostDirectGroup = false AND plan.useReverseConnect = false.
+    final androidPeer = UnifiedPeer(
+      peerId: '0000000000000001',
+      name: 'PeerAndroid',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.91',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    bool? observedJoinHostReverse;
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 22),
+      }) async {
+        if (action == 'startHostAndWait') {
+          return <String, dynamic>{'ok': false, 'error': 'direct5gUnsupported'};
+        }
+        if (action == 'joinHost') {
+          observedJoinHostReverse = reverseConnect;
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'LocalAndroid');
+    fakeSender.triggerReverseListeningOnCustomSend = true;
+
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
+
+    expect(fakeSender.lastListenReverse, isTrue);
+    expect(observedJoinHostReverse, isTrue);
+    expect(cubit.state.model.phase, TransferPhase.done);
+  });
+
+  test('BLE startHostAndWait honors allow24GhzFallback=!senderCanHost5g and sends hostFailed when 5GHz host fails', () async {
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: true,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = null;
+    fakeBridge.gattResponse = {'ok': true};
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinHost');
+    await cubit.startReceiver();
+
+    // Register sender peer advertising 5GHz host capability over BLE.
+    registry.upsertBleBeacon(
+      const BleBeaconPayload(
+        caps: PeerCapabilities(
+          tlsSupported: true,
+          direct5gHostCapable: true,
+          directClientCapable: true,
+          multiStreamSupported: true,
+          platform: PeerPlatform.android,
+        ),
+        peerId: 'abcd1234abcd1234',
+        fingerprintPrefix: '1111222233334444',
+        transferPort: 62004,
+        sessionNonce: 1,
+      ),
+      bleAddress: 'AA:BB:CC:DD:EE:01',
+      deviceName: 'Pixel5G',
+    );
+
+    fakeBridge.controller.add(
+      const DirectGattLinkRequestEvent(
+        requestId: 'ble-req-5g',
+        peerId: 'abcd1234abcd1234',
+        peerName: 'Pixel5G',
+        action: 'startHostAndWait',
+        sourceBleAddress: 'AA:BB:CC:DD:EE:01',
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+
+    expect(fakeBridge.lastAllow24GhzFallback, isFalse);
+    expect(
+      fakeBridge.gattExchanges.any(
+        (m) =>
+            (m['payload'] as Map)['action'] == 'hostFailed' &&
+            (m['payload'] as Map)['error'] == 'direct5gUnsupported',
+      ),
+      isTrue,
+    );
+  });
+
+  test('single pre-existing hotspot client is NOT short-circuited before real peer joins', () async {
+    final sampleFile = File('${tempDir.path}/hotspot_wait_new.txt')..writeAsStringSync('wait-new');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'MyWinHotspot',
+      psk: 'hotspotpass',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+    // 1 unrelated tablet already connected before transfer begins.
+    fakeBridge.hostClientsToReturn = const ['192.168.137.10'];
+
+    final androidPeer = UnifiedPeer(
+      peerId: 'android-peer-wait-new',
+      name: 'Pixel',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.92',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: false,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit(
+      hostedClientProber: (ip, port, {expectedFingerprint, expectedFingerprintPrefix}) async =>
+          false,
+      existingClientProbeGrace: const Duration(seconds: 5),
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 15),
+      }) async {
+        // Real peer joins 350ms AFTER joinHost — previously tick 0 immediately
+        // returned pre-existing 192.168.137.10!
+        Future<void>.delayed(const Duration(milliseconds: 350), () {
+          fakeBridge.hostClientsToReturn = const [
+            '192.168.137.10',
+            '192.168.137.88',
+          ];
+        });
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'WinHost');
+
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
+
+    expect(fakeSender.lastTargetIp, '192.168.137.88');
+    expect(cubit.state.model.phase, TransferPhase.done);
+  });
+
+  test('Direct control rejects unauthorized LAN teardown and unsigned untrusted BLE EvilAP joinHost on Windows', () async {
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: true,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-HOST',
+      psk: 'pass12345',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinVictim');
+    await cubit.startReceiver();
+
+    final ownerFp = List.filled(64, 'a').join();
+    final attackerFp = List.filled(64, 'f').join();
+    final handler = fakeReceiver.capturedDirectControl!;
+
+    // 1. Unsigned untrusted BLE joinHost from an unseen peer (even spoofing
+    // DIRECT-DQ-EVIL1 with reverseConnect=true) MUST be blocked on Windows
+    // and immediately report joinFailed when sourceBleAddress is known.
+    fakeBridge.gattResponse = {'ok': true};
+    fakeBridge.controller.add(
+      DirectGattLinkRequestEvent(
+        requestId: 'evil-req',
+        peerId: 'ble-attacker',
+        peerName: 'EvilPhone',
+        action: 'joinHost',
+        ssid: 'DIRECT-DQ-EVIL1',
+        psk: '12345678',
+        useReverseConnect: true,
+        reverseToken: 'tok-evil',
+        peerFingerprint: attackerFp,
+        sourceBleAddress: 'DE:AD:BE:EF:00:01',
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fakeBridge.connectClientCalls, 0);
+    expect(
+      fakeBridge.gattExchanges.any(
+        (m) =>
+            (m['payload'] as Map)['action'] == 'joinFailed' &&
+            (m['payload'] as Map)['targetRequestId'] == 'evil-req',
+      ),
+      isTrue,
+    );
+
+    // 1b. Legitimate Android 16 5GHz LOHS (`AndroidShare_8421`) from a peer
+    // discovered on the local BLE radar with matching fingerprintPrefix +
+    // reverseConnect + reverseToken IS allowed on Windows.
+    final legitFp = '1122334455667788${List.filled(48, 'b').join()}';
+    registry.upsertBleBeacon(
+      const BleBeaconPayload(
+        caps: PeerCapabilities(
+          tlsSupported: true,
+          direct5gHostCapable: true,
+          directClientCapable: true,
+          multiStreamSupported: true,
+          platform: PeerPlatform.android,
+        ),
+        peerId: 'a16peer000000001',
+        fingerprintPrefix: '1122334455667788',
+        transferPort: 62004,
+        sessionNonce: 2,
+      ),
+      bleAddress: 'AA:BB:CC:DD:EE:16',
+      deviceName: 'PixelAndroid16',
+    );
+    fakeBridge.controller.add(
+      DirectGattLinkRequestEvent(
+        requestId: 'a16-req',
+        peerId: 'a16peer000000001',
+        peerName: 'PixelAndroid16',
+        action: 'joinHost',
+        ssid: 'AndroidShare_8421',
+        psk: 'lohspass1234',
+        hostIp: '192.168.179.1',
+        port: 45123,
+        useReverseConnect: true,
+        reverseToken: 'tok-a16',
+        peerFingerprint: legitFp,
+        sourceBleAddress: 'AA:BB:CC:DD:EE:16',
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(fakeBridge.connectClientCalls, 1);
+    expect(fakeReceiver.reverseCalls, hasLength(1));
+
+    // 2. Owner starts a hosted Direct session.
+    final startResp = await handler(
+      DirectControlRequest(
+        requestId: 'req-owner',
+        senderIp: '192.168.1.50',
+        senderPeerId: 'owner-peer',
+        senderDeviceName: 'OwnerPhone',
+        senderFingerprint: ownerFp,
+        action: 'startHostAndWait',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(startResp['ok'], isTrue);
+    fakeBridge.stopDirectCalled = false;
+
+    // 3. Different peer attempting LAN teardown MUST be rejected.
+    final badTeardown = await handler(
+      DirectControlRequest(
+        requestId: 'req-dos',
+        senderIp: '192.168.1.99',
+        senderPeerId: 'attacker-peer',
+        senderDeviceName: 'Attacker',
+        senderFingerprint: attackerFp,
+        action: 'teardown',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(badTeardown['ok'], isFalse);
+    expect(badTeardown['error'], 'unauthorizedTeardown');
+    expect(fakeBridge.stopDirectCalled, isFalse);
+
+    // 4. Legitimate owner teardown succeeds cleanly.
+    final okTeardown = await handler(
+      DirectControlRequest(
+        requestId: 'req-owner-end',
+        senderIp: '192.168.1.50',
+        senderPeerId: 'owner-peer',
+        senderDeviceName: 'OwnerPhone',
+        senderFingerprint: ownerFp,
+        action: 'teardown',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(okTeardown['ok'], isTrue);
+    expect(fakeBridge.stopDirectCalled, isTrue);
+  });
+
+  test('external files after completed send auto-dismiss progress without losing selection, cancelReceiving clears isReceivingActive, and retryLastSend resends', () async {
+    final file1 = File('${tempDir.path}/first_out.txt')..writeAsStringSync('1');
+    final file2 = File('${tempDir.path}/shared_after.txt')..writeAsStringSync('2');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: false,
+      localPlatform: PeerPlatform.windows,
+    );
+    final peer = UnifiedPeer(
+      peerId: 'lan-peer-ux',
+      name: 'PeerUX',
+      platform: PeerPlatform.windows,
+      lanIp: '192.168.1.70',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: false,
+        directClientCapable: false,
+        multiStreamSupported: true,
+        platform: PeerPlatform.windows,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinBox');
+    await cubit.startReceiver();
+
+    // 1. Outgoing send fails -> canRetryLastSend becomes true -> retryLastSend succeeds.
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      if (idx == 1) {
+        onUpdate(
+          TransferModel(
+            status: 'Connection lost',
+            phase: TransferPhase.failed,
+          ),
+        );
+        throw const TransferSendException('Connection lost', TransferPhase.failed);
+      }
+      onUpdate(
+        TransferModel(
+          status: 'Transfer Complete!',
+          progress: 1.0,
+          phase: TransferPhase.done,
+        ),
+      );
+    };
+    await cubit.sendToPeer(peer, paths: [file1.path]);
+    expect(cubit.state.canRetryLastSend, isTrue);
+    expect(cubit.state.showProgressView, isTrue);
+
+    await cubit.retryLastSend();
+    expect(fakeSender.callCount, 2);
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(cubit.state.canRetryLastSend, isFalse);
+
+    // 2. While sitting on completed send (showProgressView=true), sharing a new file
+    // auto-dismisses the completed progress screen and preserves the newly shared file.
+    await cubit.addExternalFiles([file2.path]);
+    expect(cubit.state.showProgressView, isFalse);
+    expect(cubit.state.selectedPaths, equals([file2.path]));
+
+    // Calling dismissProgress afterward must NEVER wipe newly queued selectedPaths.
+    cubit.dismissProgress();
+    expect(cubit.state.selectedPaths, equals([file2.path]));
+
+    // 3. Active receive blocks sendToPeer, and cancelReceiving clears isReceivingActive synchronously.
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving...',
+        fileName: 'in.bin',
+        totalSize: 5.0,
+        transferred: 1.0,
+        progress: 0.2,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(cubit.state.isReceivingActive, isTrue);
+
+    final callsBeforeBlockedSend = fakeSender.callCount;
+    await cubit.sendToPeer(peer, paths: [file2.path]);
+    expect(fakeSender.callCount, callsBeforeBlockedSend);
+
+    cubit.cancelReceiving();
+    expect(cubit.state.isReceivingActive, isFalse);
+    expect(cubit.state.model.phase, TransferPhase.cancelled);
+
+    // Terminal cancelled update from receiver must still log cancelled receive
+    // into HistoryService even though cancelReceiving() cleared isReceivingActive.
+    final beforeHistoryCount = (await HistoryService.loadHistory()).length;
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Cancelled',
+        fileName: 'in.bin',
+        totalSize: 5.0,
+        transferred: 1.0,
+        progress: 0.2,
+        phase: TransferPhase.cancelled,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    final historyAfterCancel = await HistoryService.loadHistory();
+    expect(historyAfterCancel.length, greaterThan(beforeHistoryCount));
+    expect(historyAfterCancel.first.direction, 'receive');
+    expect(historyAfterCancel.first.status, 'cancelled');
+    expect(historyAfterCancel.first.fileName, 'in.bin');
   });
 }

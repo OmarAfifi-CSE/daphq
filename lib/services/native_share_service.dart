@@ -16,9 +16,11 @@ class NativeShareService {
   static final List<String> _buffer = [];
   static Timer? _flushTimer;
   static StreamSubscription<dynamic>? _subscription;
+  static TransferCubit? _activeCubit;
 
   static void init(BuildContext context) {
     final cubit = context.read<TransferCubit>();
+    _activeCubit = cubit;
     _flushTimer?.cancel();
     _flushTimer = null;
     _subscription?.cancel();
@@ -29,9 +31,17 @@ class NativeShareService {
           if (event.startsWith('{') && event.contains('"status"')) {
             try {
               final json = jsonDecode(event);
-              if (json['status'] == 'done') {
+              if (json['status'] == 'start') {
+                cubit.setExternalShareAdding(true);
+              } else if (json['status'] == 'done') {
                 debugPrint('NativeShareService: All files processed.');
                 _flushBuffer(cubit);
+                cubit.setExternalShareAdding(false);
+              } else if (json['status'] == 'cancelled') {
+                _flushTimer?.cancel();
+                _flushTimer = null;
+                _buffer.clear();
+                cubit.setExternalShareAdding(false);
               } else if (json['status'] == 'error') {
                 // Plan T-015: the native layer could not copy this file.
                 final name = json['name']?.toString() ?? 'file';
@@ -48,6 +58,9 @@ class NativeShareService {
         }
       },
       onError: (dynamic error) {
+        if (!cubit.isClosed) {
+          cubit.setExternalShareAdding(false);
+        }
         debugPrint('NativeShareService Error: $error');
       },
     );
@@ -76,6 +89,10 @@ class NativeShareService {
       _flushTimer?.cancel();
       _flushTimer = null;
       _buffer.clear();
+      final cubit = _activeCubit;
+      if (cubit != null && !cubit.isClosed) {
+        cubit.setExternalShareAdding(false);
+      }
       await _channel.invokeMethod('cancelShare');
       debugPrint('NativeShareService: Cancelled ongoing share operation.');
     } catch (e) {
@@ -87,6 +104,7 @@ class NativeShareService {
     _flushTimer?.cancel();
     _flushTimer = null;
     _buffer.clear();
+    _activeCubit = null;
     await _subscription?.cancel();
     _subscription = null;
   }
