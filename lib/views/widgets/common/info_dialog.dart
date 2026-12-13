@@ -47,101 +47,60 @@ class InfoDialog extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: AppColors.primary.withAlpha(15),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.info_outline_rounded,
-                        color: AppColors.primaryLight,
-                        size: 22,
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    const Expanded(
-                      child: Text(
-                        AppConstants.infoTitle,
-                        style: TextStyle(
-                          color: AppColors.textPrimary,
-                          fontSize: 20,
-                          fontWeight: FontWeight.w700,
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: AppColors.primary.withAlpha(15),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: const Icon(
+                                Icons.info_outline_rounded,
+                                color: AppColors.primaryLight,
+                                size: 22,
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            const Expanded(
+                              child: Text(
+                                AppConstants.infoTitle,
+                                style: TextStyle(
+                                  color: AppColors.textPrimary,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  AppConstants.infoIntro,
-                  style: TextStyle(
-                    color: AppColors.textSecondary,
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(height: 20),
-                _stepItem(
-                  1,
-                  Icons.wifi_rounded,
-                  AppConstants.infoStep1Title,
-                  AppConstants.infoStep1Desc,
-                ),
-                _stepItem(
-                  2,
-                  Icons.devices_rounded,
-                  AppConstants.infoStep2Title,
-                  AppConstants.infoStep2Desc,
-                ),
-                _stepItem(
-                  3,
-                  Icons.send_rounded,
-                  AppConstants.infoStep3Title,
-                  AppConstants.infoStep3Desc,
-                ),
-                const SizedBox(height: 20),
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [
-                        AppColors.primary.withAlpha(12),
-                        AppColors.primary.withAlpha(6),
-                      ],
-                    ),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: AppColors.primary.withAlpha(20)),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: AppColors.primary.withAlpha(20),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: const Icon(
-                          Icons.speed_rounded,
-                          color: AppColors.primaryLight,
-                          size: 18,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      const Expanded(
-                        child: Text(
-                          AppConstants.infoTip,
+                        const SizedBox(height: 8),
+                        const Text(
+                          AppConstants.infoIntro,
                           style: TextStyle(
-                            color: AppColors.primaryLight,
+                            color: AppColors.textSecondary,
                             fontSize: 13,
-                            fontWeight: FontWeight.w500,
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
+                        const SizedBox(height: 20),
+                        _stepItem(
+                          1,
+                          Icons.devices_rounded,
+                          AppConstants.infoStep1Title,
+                          AppConstants.infoStep1Desc,
+                        ),
+                        _stepItem(
+                          2,
+                          Icons.send_rounded,
+                          AppConstants.infoStep2Title,
+                          AppConstants.infoStep2Desc,
+                        ),
+                        _stepItem(
+                          3,
+                          Icons.verified_user_rounded,
+                          AppConstants.infoStep3Title,
+                          AppConstants.infoStep3Desc,
+                        ),
                       ],
                     ),
                   ),

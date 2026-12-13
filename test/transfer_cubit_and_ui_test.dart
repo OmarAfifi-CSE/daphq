@@ -1126,6 +1126,10 @@ void main() {
             _wrapWithApp(cubit: cubit, child: const InfoDialog()),
           );
           await tester.pump(const Duration(milliseconds: 50));
+          expect(find.text('Discover Nearby Devices'), findsOneWidget);
+          expect(find.text('Pick & Send Anything'), findsOneWidget);
+          expect(find.text('Accept Once — or Trust Forever'), findsOneWidget);
+          expect(find.textContaining('Pro Tip:'), findsNothing);
           expect(
             tester.takeException(),
             isNull,

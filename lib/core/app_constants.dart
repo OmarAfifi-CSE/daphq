@@ -72,7 +72,6 @@ class AppConstants {
   static const String senderMode = 'Sender Mode';
   static const String nearbyDevices = 'Nearby Devices';
   static const String searchingDevices = 'Searching for devices...';
-  static const String noDevicesFound = 'No devices found yet. Make sure both are on same Wi-Fi.';
   static const String readyToReceive = 'Ready to Receive';
   static const String noFolderSelected = 'No receive folder selected';
   static const String saveToPrefix = 'Save to: ';
@@ -95,14 +94,13 @@ class AppConstants {
 
   // --- Instructions & Info ---
   static const String infoTitle = 'Ready to Transfer?';
-  static const String infoIntro = 'Follow these tips for a lightning-fast experience:';
-  static const String infoStep1Title = 'Connect';
-  static const String infoStep1Desc = 'Ensure both devices are on the same Wi-Fi or Hotspot.';
-  static const String infoStep2Title = 'Discover';
-  static const String infoStep2Desc = 'Open Daphq on both devices — nearby peers appear automatically on the radar.';
-  static const String infoStep3Title = 'Send';
-  static const String infoStep3Desc = 'Select a device, pick your files, and start the transfer.';
-  static const String infoTip = 'Pro Tip: Use 5GHz Wi-Fi or Hotspot for lightning-fast speeds.';
+  static const String infoIntro = 'No cables, no login, no network setup — just open and share:';
+  static const String infoStep1Title = 'Discover Nearby Devices';
+  static const String infoStep1Desc = 'Open Daphq on your devices—they appear on the radar automatically on your Wi-Fi (or via Bluetooth when there is no router).';
+  static const String infoStep2Title = 'Pick & Send Anything';
+  static const String infoStep2Desc = 'Tap any device and choose photos, videos, or whole folders. You can also drag files in or share straight from any app.';
+  static const String infoStep3Title = 'Accept Once — or Trust Forever';
+  static const String infoStep3Desc = 'Transfers stay private and ask before saving. Check "Trust this device" once so your own devices send instantly next time.';
   static const String gotIt = 'Got it';
 
   // --- Layout Constants ---
