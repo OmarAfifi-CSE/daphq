@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [3.1.0] (`3.1.0+11`)
 
-Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **162 passing tests**.
+Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, upgrades Trusted Devices management & everyday-user onboarding, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **166 passing tests**.
 
 ### Added
 
@@ -21,6 +21,9 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
   * Added correlated `joinFailed` and `hostFailed` signaling with `requestId`/`targetRequestId` so pre-bytes Direct setup failures switch to the alternate host or Router LAN immediately instead of waiting for connection timeouts.
 * **Android Share Processing Indicator (`NativeShareHandler.kt`, `NativeShareService`):**
   * Emits cooperative `start`/`done`/`cancelled` share stream events with live `"Processing files..."` feedback while staging large shared items from the Android Share sheet.
+* **Smart Trusted Devices Management (`TrustedDevicesDialog`, `AuthDialog`, `TrustedDevicesService`):**
+  * Highlights currently reachable trusted peers with an **`Active now`** badge, tags stale duplicate keys left behind by reinstalls or data clears as **`Older key`**, shows **`Last used`** timestamps alongside key prefixes, sorts active peers first, and adds 1-tap **`Remove older`** cleanup (`revokeTrustedDevices`).
+  * Detects when an incoming transfer arrives with a new verified identity matching an existing trusted device name/platform and surfaces an opt-in **`Replace older "<name>" key`** option inside `AuthDialog`.
 
 ### Security
 
@@ -40,6 +43,9 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
   * Refactored `DeviceTransferMenu` onto a single persistent `CustomScrollView` (fixing mid-drag `DraggableScrollableSheet` interruptions), pinned `InfoDialog` actions, added full dark-theme `MarkdownStyleSheet` styling and active **Cancel** support to `UpdateDialog`, and verified overflow-free layouts down to `320×540` and `720×420` at `1.5×` text scaling.
 * **Zero-Flash Windows Startup (`DesktopWindowHelper`, `main.dart`):**
   * Deferred `window.show()` and focus until after the first painted frame on Windows, eliminating the unpainted startup window flash.
+* **Everyday-Friendly Onboarding, README & Website (`InfoDialog`, `AppConstants`, `README.md`, `docs/`):**
+  * Replaced outdated manual Wi-Fi/Hotspot prompts and the bottom `Pro Tip` card in `InfoDialog` with 3 plain-language steps covering automatic radar discovery, whole-folder & Share/drag sending, and optional `"Trust this device"` auto-accept.
+  * Refined user-facing copy across `README.md` and the website (`docs/index.html`, `docs/js/main.js`) to remove technical jargon and match launch-ready automatic discovery/receiving.
 * **Website & Toolchain Upgrades:**
   * Updated official website links across the app, documentation, and metadata to **`https://daphq.omar-afifi.com/`**.
   * Upgraded dependencies and platform tooling to **Flutter 3.50 / Dart `^3.14.0`**, **Gradle 9.5.0 / AGP 9.3.1 / Kotlin 2.4.20**, `material_ui ^1.13.0`, `window_manager ^0.7.2`, `file_picker ^13.6.1`, `permission_handler ^13.1.1`, `flutter_foreground_task ^11.0.3`, `package_info_plus ^10.2.2`, `device_info_plus ^13.3.0`, and `flutter_markdown_plus ^1.1.0`.
@@ -55,8 +61,11 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
 * **Updater & Menu Edge Cases (`UpdateDialog`, `DeviceTransferMenu`, `CustomSnackBar`, `TrustedDevicesDialog`):**
   * Guarded `UpdateDialog` downloads with a monotonic sequence token (`_downloadSeq`) and per-attempt `.partial.$seq` files so cancelling during SHA-256 verification or rapid Cancel → Retry never installs a cancelled package or deletes an active retry.
   * Fixed 1-peer offline detection (`[peer] -> []`) and auto-dismiss on incoming receive in `DeviceTransferMenu`, stabilized `CustomSnackBar` timer refresh, and moved `TrustedDevicesDialog` `SafeArea` inside the sheet background.
-* **Automated Regression Coverage (`test/` — 162 passing tests):**
-  * Expanded the suite from **118 to 162 automated tests** covering TLS pinning, Direct `dataToken` rejection, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
+* **First-Run Empty Trust Store & Windows MSVC C4190 (`TrustedDevicesService`, `TransferCubit`, `daphq_direct_win.cpp`):**
+  * Fixed `Unsupported operation: Cannot modify an unmodifiable list` in `TrustedDevicesService.listTrustedDevices()` before any trusted device store exists on disk, and refreshed `lastSeen` / `displayName` after verified successful outgoing transfers too.
+  * Moved `DeriveStableDirectPsk` out of the `extern "C"` linkage block into the anonymous C++ namespace in `windows/direct/daphq_direct_win.cpp`, resolving MSVC `warning C4190`.
+* **Automated Regression Coverage (`test/` — 166 passing tests):**
+  * Expanded the suite from **118 to 166 automated tests** covering TLS pinning, Direct `dataToken` rejection, Trusted Devices live/stale key cleanup & same-name key replacement, empty trust-store safety, `InfoDialog` onboarding copy, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
 
 ---
 

@@ -12,7 +12,7 @@ const screenCatalog = {
     width: 1086,
     height: 693,
     title: 'Windows Desktop Radar.',
-    desc: 'Toggle Discoverable, pick your download folder, and spot nearby devices cleanly on a calm midnight radar.',
+    desc: 'Ready automatically on launch—pick your save folder and spot nearby phones and PCs cleanly on a calm midnight radar.',
     alt: 'Daphq Windows desktop app showing a nearby Android phone on the Orbital Radar',
     ariaLabel: 'Real Windows desktop screenshot of the Daphq app',
   },

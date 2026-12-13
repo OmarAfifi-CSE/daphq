@@ -18,7 +18,7 @@
     <img alt="Windows 10/11 + Android" src="https://img.shields.io/badge/Platforms-Windows_10%2F11_%2B_Android-448AFF?style=flat-square">
     <img alt="Offline Transfers" src="https://img.shields.io/badge/100%25_Local-No_Internet_Needed-64B5F6?style=flat-square">
     <img alt="Zero Telemetry" src="https://img.shields.io/badge/Telemetry-Zero-0A0A1A?style=flat-square">
-    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-162_Passing-2EA043?style=flat-square">
+    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-166_Passing-2EA043?style=flat-square">
   </p>
 
   <br>
@@ -36,10 +36,10 @@ Moving big videos or whole photo albums between your phone and PC shouldn't requ
 | Story | The Experience | What Daphq Does |
 | :--- | :--- | :--- |
 | **📦 Move the Big Stuff** | Less *"still uploading..."* More *"already there."* Send 4K videos or entire folder trees without cloud limits or file compression. | Sends full folders (including empty subfolders &amp; exact filenames) at **80–90+ MB/s** on 5GHz Wi-Fi |
-| **⚡ Zero-Touch 5GHz Link** | No typing IP addresses or fighting network settings. Open Daphq, pick a device, and transfer directly. | Automatic Wi-Fi &amp; Bluetooth pairing with live route badge and bidirectional 5GHz host flip |
+| **⚡ Zero-Touch 5GHz Link** | No typing IP addresses or fighting network settings. Open Daphq, pick a device, and transfer directly. | Discovers nearby devices over Wi-Fi (or Bluetooth with no router) and picks the fastest local connection |
 | **📡 Safe With Manual Hotspots** | Already running Windows Mobile Hotspot for other devices? Daphq never resets your password or shuts your hotspot down. | Detects &amp; reuses your active Windows Mobile Hotspot cleanly without leaving stray profiles |
 | **🖱️ Share From Anywhere** | Send straight from where your files already live instead of digging through pickers twice. | Right-click **Send via Daphq** in Windows Explorer or use Android's **Share** menu with original filenames preserved |
-| **🔒 Nothing Leaves the Room** | Family photos and personal work never touch the internet, never burn mobile data, and never transfer without permission. | Pinned **TLS 1.3** encryption on shared Wi-Fi, explicit receiver approval, and Trusted Devices |
+| **🔒 Nothing Leaves the Room** | Family photos and personal work never touch the internet, never burn mobile data, and never transfer without permission. | Private device-to-device encryption, your permission before saving, and one-tap Trusted Devices |
 
 ---
 
@@ -77,9 +77,9 @@ Clean, calm, and consistent across desktop and mobile—featuring a live Orbital
 ## ⚡ Open. Tap. Done.
 
 ```text
-[01. Open Daphq]            ➔       [02. Tap a Device]          ➔       [03. Watch It Fly]
-Turn on Receive on the               Nearby phones & PCs appear          Accept once on the receiving
-device getting the files.            on your Orbital Radar.              device—5GHz Direct handles the rest.
+[01. Open Daphq]            ➔       [02. Tap a Device]          ➔       [03. Accept & Enjoy]
+Open the app on both devices         Nearby phones & PCs appear          Approve once to save (or Trust
+(no router? Bluetooth works too).    automatically on your radar.        your own devices for instant drops).
 ```
 
 > **Note on your very first Android direct transfer:** Android asks once to confirm connecting directly to your PC's Wi-Fi link. Because Daphq remembers and reuses consistent link credentials, future transfers reconnect smoothly without manual re-selection.
@@ -88,9 +88,10 @@ device getting the files.            on your Orbital Radar.              device�
 
 ## ✨ Designed for Everyday Reliability
 
-* **Real 5GHz Speed, Zero Bloat:** Streams directly over your local Wi-Fi hardware to saturate 802.11ac / Wi-Fi 6 speeds instead of throttling through slow web wrappers.
-* **Bidirectional Smart Fallback:** If one device's Wi-Fi chip can't host a 5GHz direct group (including Android ↔ Android and Windows ↔ Windows), Daphq flips hosting automatically or falls back seamlessly to encrypted Wi-Fi LAN.
+* **Real 5GHz Speed, Zero Bloat:** Streams directly over your local Wi-Fi hardware to hit full Wi-Fi speeds instead of slowing down inside web wrappers or cloud uploads.
+* **Smart Automatic Connection:** Works smoothly between Android ↔ Windows, Android ↔ Android, and PC ↔ PC—negotiating the fastest direct link automatically and falling back cleanly to encrypted local Wi-Fi when needed.
 * **Whole Folder &amp; Exact Filename Fidelity:** Preserves nested directory trees (including empty subfolders and 0-byte files) and original shared filenames verbatim—safely renaming duplicates (`photo (1).jpg`) instead of overwriting.
+* **Trusted Devices Without Clutter:** Check **Trust this device** once so future drops from your own phone or PC start instantly; see which keys are currently active and remove older keys after reinstalling in one tap.
 * **1-Tap Retry, Transfer History &amp; Quick Access:** Retry interrupted sends with a single tap, review completed transfers anytime, and jump straight to received files with **Show in Folder**.
 * **Clear Status, Not Cryptic Errors:** Live route badges (`Direct 5GHz Wi-Fi`, `Direct Hotspot`, `Wi-Fi Network • Encrypted`), friendly status prompts, and synced sender/receiver progress bars (`MB/s` and live ETA).
 
@@ -127,7 +128,7 @@ git clone https://github.com/omarafifi-cse/daphq.git
 cd daphq
 flutter pub get
 
-# Static analysis & automated test suite (162 passing tests)
+# Static analysis & automated test suite (166 passing tests)
 flutter analyze
 flutter test
 ```
