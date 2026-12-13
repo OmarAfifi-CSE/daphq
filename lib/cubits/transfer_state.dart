@@ -15,6 +15,7 @@ class AuthRequest {
   final bool isTls;
   final bool isTrustedPeer;
   final bool isFingerprintMismatch;
+  final bool hasSameNameTrustedPeer;
 
   AuthRequest({
     required this.senderIp,
@@ -26,6 +27,7 @@ class AuthRequest {
     this.isTls = false,
     this.isTrustedPeer = false,
     this.isFingerprintMismatch = false,
+    this.hasSameNameTrustedPeer = false,
   });
 
   String get formattedSize {

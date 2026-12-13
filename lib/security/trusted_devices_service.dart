@@ -48,6 +48,29 @@ class TrustedDevice {
     );
   }
 
+  String get formattedLastSeen {
+    if (lastSeen <= 0) return '';
+    final date = DateTime.fromMillisecondsSinceEpoch(lastSeen);
+    final now = DateTime.now();
+    final diff = now.difference(date);
+    if (diff.isNegative || diff.inMinutes < 1) {
+      return 'Just now';
+    }
+    if (diff.inHours < 1) {
+      return '${diff.inMinutes}m ago';
+    }
+    if (diff.inDays < 1 && date.day == now.day) {
+      return '${diff.inHours}h ago';
+    }
+    final yesterday = now.subtract(const Duration(days: 1));
+    if (date.year == yesterday.year &&
+        date.month == yesterday.month &&
+        date.day == yesterday.day) {
+      return 'Yesterday';
+    }
+    return '${date.day}/${date.month}/${date.year}';
+  }
+
   Map<String, dynamic> toJson() => <String, dynamic>{
         'peerId': peerId,
         'certFingerprint': certFingerprint,
@@ -126,15 +149,15 @@ class TrustedDevicesService {
   Future<List<TrustedDevice>> _readUnlocked() async {
     final file = await _getFile();
     if (!await file.exists()) {
-      return const <TrustedDevice>[];
+      return <TrustedDevice>[];
     }
     final raw = await file.readAsString();
     if (raw.trim().isEmpty) {
-      return const <TrustedDevice>[];
+      return <TrustedDevice>[];
     }
     final decoded = jsonDecode(raw);
     if (decoded is! List) {
-      return const <TrustedDevice>[];
+      return <TrustedDevice>[];
     }
     return decoded
         .whereType<Map<String, dynamic>>()
@@ -153,7 +176,7 @@ class TrustedDevicesService {
 
   Future<List<TrustedDevice>> listTrustedDevices() {
     return _enqueue(() async {
-      final list = await _readUnlocked();
+      final list = List<TrustedDevice>.of(await _readUnlocked());
       list.sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
       return list;
     });
@@ -199,11 +222,54 @@ class TrustedDevicesService {
         TrustCheckResult.trusted;
   }
 
+  static bool matchesSameDeviceIdentityHint({
+    required TrustedDevice existing,
+    required String peerId,
+    required String displayName,
+    String platform = 'unknown',
+  }) {
+    final normalizedId = peerId.trim().toLowerCase();
+    final normalizedName = displayName.trim().toLowerCase();
+    final normalizedPlatform = platform.trim().toLowerCase();
+    final existingName = existing.displayName.trim().toLowerCase();
+    final existingPlatform = existing.platform.trim().toLowerCase();
+
+    if (existing.peerId == normalizedId ||
+        normalizedName.isEmpty ||
+        normalizedName == 'unknown device' ||
+        existingName != normalizedName) {
+      return false;
+    }
+
+    return normalizedPlatform.isEmpty ||
+        normalizedPlatform == 'unknown' ||
+        existingPlatform.isEmpty ||
+        existingPlatform == 'unknown' ||
+        existingPlatform == normalizedPlatform;
+  }
+
+  static bool hasSameNameTrustedPeer(
+    List<TrustedDevice> devices, {
+    required String peerId,
+    required String displayName,
+    String platform = 'unknown',
+  }) {
+    return devices.any(
+      (existing) => matchesSameDeviceIdentityHint(
+        existing: existing,
+        peerId: peerId,
+        displayName: displayName,
+        platform: platform,
+      ),
+    );
+  }
+
   Future<TrustedDevice> trustDevice({
     required String peerId,
     required String certFingerprint,
     required String displayName,
     required String platform,
+    bool replaceSameNameEntries = false,
   }) {
     final normalizedId = peerId.trim().toLowerCase();
     final normalizedFp = certFingerprint.trim().toLowerCase();
@@ -214,23 +280,39 @@ class TrustedDevicesService {
     return _enqueue(() async {
       final list = await _readUnlocked();
       final now = DateTime.now().millisecondsSinceEpoch;
-      final existingIdx = list.indexWhere((d) => d.peerId == normalizedId);
+      final cleanName =
+          displayName.trim().isEmpty ? 'Unknown Device' : displayName.trim();
+      final cleanPlatform =
+          platform.trim().isEmpty ? 'unknown' : platform.trim();
+
+      final filtered = replaceSameNameEntries
+          ? list
+              .where(
+                (d) => !matchesSameDeviceIdentityHint(
+                  existing: d,
+                  peerId: normalizedId,
+                  displayName: cleanName,
+                  platform: cleanPlatform,
+                ),
+              )
+              .toList()
+          : List<TrustedDevice>.from(list);
+
+      final existingIdx = filtered.indexWhere((d) => d.peerId == normalizedId);
       final record = TrustedDevice(
         peerId: normalizedId,
         certFingerprint: normalizedFp,
-        displayName:
-            displayName.trim().isEmpty ? 'Unknown Device' : displayName.trim(),
-        platform: platform.trim().isEmpty ? 'unknown' : platform.trim(),
-        trustedAt: existingIdx >= 0 ? list[existingIdx].trustedAt : now,
+        displayName: cleanName,
+        platform: cleanPlatform,
+        trustedAt: existingIdx >= 0 ? filtered[existingIdx].trustedAt : now,
         lastSeen: now,
       );
-      final updated = List<TrustedDevice>.from(list);
       if (existingIdx >= 0) {
-        updated[existingIdx] = record;
+        filtered[existingIdx] = record;
       } else {
-        updated.add(record);
+        filtered.add(record);
       }
-      await _writeUnlocked(updated);
+      await _writeUnlocked(filtered);
       return record;
     });
   }
@@ -253,11 +335,20 @@ class TrustedDevicesService {
   }
 
   Future<void> revokeDevice(String peerId) {
-    final normalizedId = peerId.trim().toLowerCase();
+    return revokeDevices([peerId]);
+  }
+
+  Future<void> revokeDevices(Iterable<String> peerIds) {
+    final normalizedIds = peerIds
+        .map((id) => id.trim().toLowerCase())
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    if (normalizedIds.isEmpty) return Future<void>.value();
     return _enqueue(() async {
       final list = await _readUnlocked();
-      final updated =
-          list.where((d) => d.peerId != normalizedId).toList(growable: false);
+      final updated = list
+          .where((d) => !normalizedIds.contains(d.peerId))
+          .toList(growable: false);
       if (updated.length != list.length) {
         await _writeUnlocked(updated);
       }

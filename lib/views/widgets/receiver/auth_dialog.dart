@@ -12,7 +12,9 @@ DialogRoute<bool> createAuthDialogRoute({
   bool isTls = false,
   bool isFingerprintMismatch = false,
   bool canTrustPeer = false,
+  bool hasSameNameTrustedPeer = false,
   ValueChanged<bool>? onTrustChanged,
+  ValueChanged<bool>? onReplaceSameNameChanged,
 }) {
   return DialogRoute<bool>(
     context: context,
@@ -26,7 +28,9 @@ DialogRoute<bool> createAuthDialogRoute({
       isTls: isTls,
       isFingerprintMismatch: isFingerprintMismatch,
       canTrustPeer: canTrustPeer,
+      hasSameNameTrustedPeer: hasSameNameTrustedPeer,
       onTrustChanged: onTrustChanged,
+      onReplaceSameNameChanged: onReplaceSameNameChanged,
     ),
   );
 }
@@ -43,7 +47,9 @@ Future<bool> showAuthDialog({
   bool isTls = false,
   bool isFingerprintMismatch = false,
   bool canTrustPeer = false,
+  bool hasSameNameTrustedPeer = false,
   ValueChanged<bool>? onTrustChanged,
+  ValueChanged<bool>? onReplaceSameNameChanged,
 }) async {
   return await Navigator.of(context, rootNavigator: true).push<bool>(
         createAuthDialogRoute(
@@ -55,7 +61,9 @@ Future<bool> showAuthDialog({
           isTls: isTls,
           isFingerprintMismatch: isFingerprintMismatch,
           canTrustPeer: canTrustPeer,
+          hasSameNameTrustedPeer: hasSameNameTrustedPeer,
           onTrustChanged: onTrustChanged,
+          onReplaceSameNameChanged: onReplaceSameNameChanged,
         ),
       ) ??
       false;
@@ -69,7 +77,9 @@ class _AuthDialogContent extends StatefulWidget {
   final bool isTls;
   final bool isFingerprintMismatch;
   final bool canTrustPeer;
+  final bool hasSameNameTrustedPeer;
   final ValueChanged<bool>? onTrustChanged;
+  final ValueChanged<bool>? onReplaceSameNameChanged;
 
   const _AuthDialogContent({
     required this.senderIp,
@@ -79,7 +89,9 @@ class _AuthDialogContent extends StatefulWidget {
     this.isTls = false,
     this.isFingerprintMismatch = false,
     this.canTrustPeer = false,
+    this.hasSameNameTrustedPeer = false,
     this.onTrustChanged,
+    this.onReplaceSameNameChanged,
   });
 
   @override
@@ -90,10 +102,12 @@ class _AuthDialogContentState extends State<_AuthDialogContent>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulseController;
   bool _trustDevice = false;
+  late bool _replaceSameName;
 
   @override
   void initState() {
     super.initState();
+    _replaceSameName = widget.hasSameNameTrustedPeer;
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1500),
@@ -104,6 +118,19 @@ class _AuthDialogContentState extends State<_AuthDialogContent>
   void dispose() {
     _pulseController.dispose();
     super.dispose();
+  }
+
+  void _setTrustDevice(bool next) {
+    setState(() => _trustDevice = next);
+    widget.onTrustChanged?.call(next);
+    if (next && widget.hasSameNameTrustedPeer) {
+      widget.onReplaceSameNameChanged?.call(_replaceSameName);
+    }
+  }
+
+  void _setReplaceSameName(bool next) {
+    setState(() => _replaceSameName = next);
+    widget.onReplaceSameNameChanged?.call(next);
   }
 
   @override
@@ -314,10 +341,7 @@ class _AuthDialogContentState extends State<_AuthDialogContent>
                             const SizedBox(height: 12),
                             InkWell(
                               borderRadius: BorderRadius.circular(10),
-                              onTap: () {
-                                setState(() => _trustDevice = !_trustDevice);
-                                widget.onTrustChanged?.call(_trustDevice);
-                              },
+                              onTap: () => _setTrustDevice(!_trustDevice),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 10,
@@ -338,26 +362,87 @@ class _AuthDialogContentState extends State<_AuthDialogContent>
                                       checkColor: Colors.black87,
                                       materialTapTargetSize:
                                           MaterialTapTargetSize.shrinkWrap,
-                                      onChanged: (val) {
-                                        final next = val ?? false;
-                                        setState(() => _trustDevice = next);
-                                        widget.onTrustChanged?.call(next);
-                                      },
+                                      onChanged: (val) =>
+                                          _setTrustDevice(val ?? false),
                                     ),
-                                    const Expanded(
-                                      child: Text(
-                                        "Trust this device for future auto-accept",
-                                        style: TextStyle(
-                                          color: AppColors.textSecondary,
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w500,
-                                        ),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          const Text(
+                                            "Trust this device for future auto-accept",
+                                            style: TextStyle(
+                                              color: AppColors.textSecondary,
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                          if (widget.hasSameNameTrustedPeer)
+                                            Text(
+                                              'An older key for "${widget.senderName}" is already trusted',
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: AppColors.warning,
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                        ],
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
                             ),
+                            if (_trustDevice &&
+                                widget.hasSameNameTrustedPeer) ...[
+                              const SizedBox(height: 8),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: () =>
+                                    _setReplaceSameName(!_replaceSameName),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.warning.withAlpha(14),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: AppColors.warning.withAlpha(45),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Checkbox(
+                                        value: _replaceSameName,
+                                        activeColor: AppColors.primaryLight,
+                                        checkColor: Colors.black87,
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        onChanged: (val) =>
+                                            _setReplaceSameName(val ?? false),
+                                      ),
+                                      Expanded(
+                                        child: Text(
+                                          'Replace older "${widget.senderName}" key',
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: AppColors.textSecondary,
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ],
                           const SizedBox(height: 20),
 

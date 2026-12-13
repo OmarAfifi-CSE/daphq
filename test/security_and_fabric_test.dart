@@ -180,6 +180,50 @@ void main() {
         TrustCheckResult.unknown,
       );
     });
+
+    test('trustDevice replaceSameNameEntries and revokeDevices clean duplicate keys from reinstalls', () async {
+      final service = TrustedDevicesService(directoryProvider: () async => tempDirA);
+      await service.trustDevice(
+        peerId: '04ae269d98e80001',
+        certFingerprint: '04ae' * 16,
+        displayName: 'OnePlus CPH2647',
+        platform: 'android',
+      );
+      await service.trustDevice(
+        peerId: 'deadbeef00001111',
+        certFingerprint: 'de' * 32,
+        displayName: 'Studio PC',
+        platform: 'windows',
+      );
+
+      final devicesBefore = await service.listTrustedDevices();
+      expect(
+        TrustedDevicesService.hasSameNameTrustedPeer(
+          devicesBefore,
+          peerId: '4ea9e07e18290002',
+          displayName: 'OnePlus CPH2647',
+          platform: 'android',
+        ),
+        isTrue,
+      );
+
+      // Replacing same-name entry keeps unrelated trusted peers intact.
+      await service.trustDevice(
+        peerId: '4ea9e07e18290002',
+        certFingerprint: '4ea9' * 16,
+        displayName: 'OnePlus CPH2647',
+        platform: 'android',
+        replaceSameNameEntries: true,
+      );
+      final afterReplace = await service.listTrustedDevices();
+      expect(afterReplace.map((d) => d.peerId).toSet(), {
+        '4ea9e07e18290002',
+        'deadbeef00001111',
+      });
+
+      await service.revokeDevices(['4ea9e07e18290002', 'deadbeef00001111']);
+      expect(await service.listTrustedDevices(), isEmpty);
+    });
   });
 
   group('BleBeaconCodec & PeerRegistry', () {

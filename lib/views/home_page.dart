@@ -602,6 +602,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ).removeRoute(previousRoute);
             }
             bool trustPeer = false;
+            bool replaceSameNamePeers = req.hasSameNameTrustedPeer;
             final route = createAuthDialogRoute(
               context: context,
               senderIp: req.senderIp,
@@ -614,8 +615,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   req.senderPeerId != null &&
                   req.senderFingerprint != null &&
                   !req.isFingerprintMismatch,
+              hasSameNameTrustedPeer: req.hasSameNameTrustedPeer,
               onTrustChanged: (value) {
                 trustPeer = value;
+              },
+              onReplaceSameNameChanged: (value) {
+                replaceSameNamePeers = value;
               },
             );
             _activeAuthRequest = req;
@@ -627,7 +632,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 _activeAuthRequest = null;
                 _authDialogRoute = null;
                 if (mounted) {
-                  cubit.resolveAuth(accepted ?? false, trustPeer: trustPeer);
+                  cubit.resolveAuth(
+                    accepted ?? false,
+                    trustPeer: trustPeer,
+                    replaceSameNamePeers: trustPeer && replaceSameNamePeers,
+                  );
                 }
               }
             });

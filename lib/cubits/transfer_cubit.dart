@@ -384,6 +384,13 @@ class TransferCubit extends Cubit<TransferState> {
     } catch (_) {}
   }
 
+  Future<void> revokeTrustedDevices(Iterable<String> peerIds) async {
+    try {
+      await _trustedDevicesService.revokeDevices(peerIds);
+      await _refreshTrustedDevices();
+    } catch (_) {}
+  }
+
   void _handleDirectFabricEvent(DirectFabricEvent event) {
     if (isClosed) return;
     if (event is DirectBleBeaconEvent) {
@@ -1955,6 +1962,7 @@ class TransferCubit extends Cubit<TransferState> {
 
   Future<bool> _authorizeIncomingTransfer(TransferAuthRequest req) async {
     bool isMismatch = false;
+    bool hasSameNameTrustedPeer = false;
 
     if (req.senderPeerId != null && req.senderFingerprint != null) {
       final trust = await _trustedDevicesService.checkTrust(
@@ -1972,6 +1980,18 @@ class TransferCubit extends Cubit<TransferState> {
         return true;
       } else if (trust == TrustCheckResult.fingerprintMismatch) {
         isMismatch = true;
+      } else {
+        final existingTrusted =
+            await _trustedDevicesService.listTrustedDevices();
+        final peerPlatform =
+            _peerRegistry.getByPeerId(req.senderPeerId!)?.platform.name ??
+            'unknown';
+        hasSameNameTrustedPeer = TrustedDevicesService.hasSameNameTrustedPeer(
+          existingTrusted,
+          peerId: req.senderPeerId!,
+          displayName: req.senderDeviceName,
+          platform: peerPlatform,
+        );
       }
     }
 
@@ -2005,6 +2025,7 @@ class TransferCubit extends Cubit<TransferState> {
           isTls: req.isTls,
           isTrustedPeer: false,
           isFingerprintMismatch: isMismatch,
+          hasSameNameTrustedPeer: hasSameNameTrustedPeer,
         ),
       ),
     );
@@ -2150,7 +2171,11 @@ class TransferCubit extends Cubit<TransferState> {
     }
   }
 
-  Future<void> resolveAuth(bool accept, {bool trustPeer = false}) async {
+  Future<void> resolveAuth(
+    bool accept, {
+    bool trustPeer = false,
+    bool replaceSameNamePeers = false,
+  }) async {
     final ar = state.authRequest;
     final pendingReq = _pendingAuthV2Request ??
         (ar == null
@@ -2179,6 +2204,7 @@ class TransferCubit extends Cubit<TransferState> {
                 ?.platform
                 .name ??
             'unknown',
+        replaceSameNameEntries: replaceSameNamePeers,
       );
       await _refreshTrustedDevices();
     }
@@ -2762,6 +2788,19 @@ class TransferCubit extends Cubit<TransferState> {
             );
           }
           await HistoryService.addEntries(entries);
+        } catch (_) {}
+      }
+
+      // Keep TrustedDevicesService lastSeen & displayName current on verified
+      // outgoing transfers too, not only incoming auto-accepts.
+      if (peer.isTrusted ||
+          (_peerRegistry.getByPeerId(peer.peerId)?.isTrusted ?? false)) {
+        try {
+          await _trustedDevicesService.touchLastSeen(
+            peer.peerId,
+            displayName: peer.name,
+          );
+          await _refreshTrustedDevices();
         } catch (_) {}
       }
 

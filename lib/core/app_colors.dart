@@ -41,6 +41,7 @@ class AppColors {
   static const Color successLight = Color(0xFF6EE7B7);
   static const Color danger = Color(0xFFFF6B6B);
   static const Color dangerLight = Color(0xFFFF9B9B);
+  static const Color warning = Color(0xFFF59E0B);
 
   /// Typography colors
   static const Color textPrimary = Color(0xFFF0F0F5);

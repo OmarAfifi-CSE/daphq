@@ -3808,4 +3808,62 @@ void main() {
     expect(historyAfterCancel.first.status, 'cancelled');
     expect(historyAfterCancel.first.fileName, 'in.bin');
   });
+
+  test('auth request flags older same-name trusted key and resolveAuth can replace it cleanly', () async {
+    final olderFp = '04ae269d98e8${'a' * 52}';
+    final newerFp = '4ea9e07e1829${'b' * 52}';
+    final otherFp = '999988887777${'c' * 52}';
+
+    await trustedService.trustDevice(
+      peerId: '04ae269d98e80001',
+      displayName: 'OnePlus CPH2647',
+      certFingerprint: olderFp,
+      platform: 'android',
+    );
+    await trustedService.trustDevice(
+      peerId: '9999888877776666',
+      displayName: 'Studio Desktop',
+      certFingerprint: otherFp,
+      platform: 'windows',
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'WinBox');
+    await cubit.startReceiver();
+
+    final authHandler = fakeReceiver.capturedAuthV2!;
+    final authFuture = authHandler(
+      TransferAuthRequest(
+        senderIp: '192.168.1.44',
+        senderDeviceName: 'OnePlus CPH2647',
+        fileCount: 1,
+        totalSizeMB: 3.5,
+        senderPeerId: '4ea9e07e18290002',
+        senderFingerprint: newerFp,
+        isTls: true,
+        isIdentityVerified: true,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    final req = cubit.state.authRequest;
+    expect(req, isNotNull);
+    expect(req!.senderPeerId, '4ea9e07e18290002');
+    expect(req.isTls, isTrue);
+    expect(req.isTrustedPeer, isFalse);
+    expect(req.isFingerprintMismatch, isFalse);
+    expect(req.hasSameNameTrustedPeer, isTrue);
+
+    await cubit.resolveAuth(
+      true,
+      trustPeer: true,
+      replaceSameNamePeers: true,
+    );
+    expect(await authFuture, isTrue);
+
+    final ids = cubit.state.trustedDevices.map((d) => d.peerId).toSet();
+    expect(ids, equals({'4ea9e07e18290002', '9999888877776666'}));
+  });
 }

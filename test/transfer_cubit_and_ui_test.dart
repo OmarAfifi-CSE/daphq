@@ -97,7 +97,24 @@ class _FakeTransferCubit extends Cubit<TransferState> implements TransferCubit {
   }
 
   @override
-  Future<void> resolveAuth(bool accept, {bool trustPeer = false}) async {
+  Future<void> revokeTrustedDevices(Iterable<String> peerIds) async {
+    final ids = peerIds.toSet();
+    revokedPeerIds.addAll(ids);
+    emit(
+      state.copyWith(
+        trustedDevices: state.trustedDevices
+            .where((d) => !ids.contains(d.peerId))
+            .toList(),
+      ),
+    );
+  }
+
+  @override
+  Future<void> resolveAuth(
+    bool accept, {
+    bool trustPeer = false,
+    bool replaceSameNamePeers = false,
+  }) async {
     lastAuthAccept = accept;
     lastAuthTrust = trustPeer;
   }
@@ -368,8 +385,10 @@ void main() {
     testWidgets(
       'TransferProgressView shows routeLabel and suppresses router warning on Direct 5GHz Wi-Fi',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(
           TransferState(
@@ -461,8 +480,10 @@ void main() {
     testWidgets(
       'AuthDialog shows TLS badge and Trust toggle without SAS PIN, and warns on MITM mismatch',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
         addTearDown(cubit.close);
@@ -605,10 +626,148 @@ void main() {
     );
 
     testWidgets(
+      'TrustedDevicesDialog highlights live Active now vs Older key duplicate and supports one-tap duplicate cleanup',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final olderFp = '04ae269d98e8${'a' * 52}';
+        final activeFp = '4ea9e07e1829${'b' * 52}';
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            trustedDevices: [
+              TrustedDevice(
+                peerId: '04ae269d98e80001',
+                certFingerprint: olderFp,
+                displayName: 'OnePlus CPH2647',
+                platform: 'android',
+                trustedAt: nowMs - 86400000 * 3,
+                lastSeen: nowMs - 86400000,
+              ),
+              TrustedDevice(
+                peerId: '4ea9e07e18290002',
+                certFingerprint: activeFp,
+                displayName: 'OnePlus CPH2647',
+                platform: 'android',
+                trustedAt: nowMs - 60000,
+                lastSeen: nowMs,
+              ),
+            ],
+            unifiedPeers: [
+              UnifiedPeer(
+                peerId: '4ea9e07e18290002',
+                name: 'OnePlus CPH2647',
+                platform: PeerPlatform.android,
+                certFingerprint: activeFp,
+                lanIp: '192.168.1.30',
+                isTrusted: true,
+                lastSeenLan: DateTime.now(),
+              ),
+            ],
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: const TrustedDevicesDialog(isDesktop: false),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('Active now'), findsOneWidget);
+        expect(find.text('Older key'), findsOneWidget);
+        expect(find.text('Remove older'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.text('Remove older'));
+        await tester.pump();
+
+        expect(cubit.revokedPeerIds, ['04ae269d98e80001']);
+        expect(find.text('Older key'), findsNothing);
+        expect(find.text('Active now'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'AuthDialog shows older-key notice and replace toggle when trusting a same-name device',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
+        addTearDown(cubit.close);
+        bool trustVal = false;
+        bool replaceVal = false;
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  await showAuthDialog(
+                    context: context,
+                    senderIp: '192.168.1.44',
+                    senderName: 'OnePlus CPH2647',
+                    fileCount: 1,
+                    formattedSize: '4.2 MB',
+                    isTls: true,
+                    canTrustPeer: true,
+                    hasSameNameTrustedPeer: true,
+                    onTrustChanged: (v) => trustVal = v,
+                    onReplaceSameNameChanged: (v) => replaceVal = v,
+                  );
+                },
+                child: const Text('Prompt'),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Prompt'));
+        await tester.pump(const Duration(milliseconds: 250));
+
+        expect(
+          find.text('An older key for "OnePlus CPH2647" is already trusted'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Replace older "OnePlus CPH2647" key'),
+          findsNothing,
+        );
+
+        await tester.ensureVisible(
+          find.text('Trust this device for future auto-accept'),
+        );
+        await tester.tap(find.text('Trust this device for future auto-accept'));
+        await tester.pump();
+
+        expect(trustVal, isTrue);
+        expect(replaceVal, isTrue);
+        expect(
+          find.text('Replace older "OnePlus CPH2647" key'),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'OrbitalRadar shows BLE, 5G+LAN, and Trusted badge cleanly without overflow',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         const blePeer = UnifiedPeer(
           peerId: '0123456789abcdef',
@@ -980,8 +1139,10 @@ void main() {
     testWidgets(
       'TransferProgressView shows directLinkStatus during Direct setup and defers to peer accept prompt',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(
           TransferState(
@@ -1032,8 +1193,10 @@ void main() {
     testWidgets(
       'CustomSnackBar handles rapid show and same-frame hide cleanly without leaking timers',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
         addTearDown(cubit.close);
@@ -1232,8 +1395,10 @@ void main() {
     testWidgets(
       'TransferProgressView does not flash slow-speed banner during waitingAuth or analyzing phases',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(
           TransferState(
@@ -1469,8 +1634,10 @@ void main() {
     testWidgets(
       'OrbitalRadar central node reads live receiveFolder instead of stale closure',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(
           TransferState(
@@ -1689,8 +1856,10 @@ void main() {
     testWidgets(
       'TransferProgressView shows 1-tap Retry, suppresses slow-speed tip on Direct Hotspot, and shows it on slow Wi-Fi LAN',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(360, 690));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(360, 690);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         final cubit = _FakeTransferCubit(
           TransferState(
