@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [3.1.0] (`3.1.0+11`)
 
-Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, upgrades Trusted Devices management & everyday-user onboarding, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **166 passing tests**.
+Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, upgrades Trusted Devices management & everyday-user onboarding, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **167 passing tests**.
 
 ### Added
 
@@ -41,6 +41,8 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
 * **120 FPS UI & Responsive Layout Polish (`lib/views/`):**
   * Cached radar sweep painters and isolated dashboard rebuilds, suppressed redundant `PeerRegistry` stream emissions on BLE RSSI-only heartbeats, moved radar pulse control into `BlocListener`, and replaced nested `AnimatedContainer` churn inside `AnimatedBuilder`.
   * Refactored `DeviceTransferMenu` onto a single persistent `CustomScrollView` (fixing mid-drag `DraggableScrollableSheet` interruptions), pinned `InfoDialog` actions, added full dark-theme `MarkdownStyleSheet` styling and active **Cancel** support to `UpdateDialog`, and verified overflow-free layouts down to `320×540` and `720×420` at `1.5×` text scaling.
+* **Transfer History Fast-Scroll Optimization (`HistoryDialog`, `HistoryService`):**
+  * Gave `HistoryDialog`'s `ListView.builder` a uniform `prototypeItem` extent (eliminating scroll-extent estimation drift during rapid desktop scrollbar drags while keeping the clean default Windows scrollbar look), precomputed relative dates (`formattedDateAt`) & file icons once per load, extracted stateless `_HistoryTile` cards, applied desktop `ClampingScrollPhysics`, isolated desktop dialog repaints in `RepaintBoundary`, and wrapped status pill labels in `Flexible` to prevent tight `1.5×` mobile overflows.
 * **Zero-Flash Windows Startup (`DesktopWindowHelper`, `main.dart`):**
   * Deferred `window.show()` and focus until after the first painted frame on Windows, eliminating the unpainted startup window flash.
 * **Everyday-Friendly Onboarding, README & Website (`InfoDialog`, `AppConstants`, `README.md`, `docs/`):**
@@ -64,8 +66,8 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
 * **First-Run Empty Trust Store & Windows MSVC C4190 (`TrustedDevicesService`, `TransferCubit`, `daphq_direct_win.cpp`):**
   * Fixed `Unsupported operation: Cannot modify an unmodifiable list` in `TrustedDevicesService.listTrustedDevices()` before any trusted device store exists on disk, and refreshed `lastSeen` / `displayName` after verified successful outgoing transfers too.
   * Moved `DeriveStableDirectPsk` out of the `extern "C"` linkage block into the anonymous C++ namespace in `windows/direct/daphq_direct_win.cpp`, resolving MSVC `warning C4190`.
-* **Automated Regression Coverage (`test/` — 166 passing tests):**
-  * Expanded the suite from **118 to 166 automated tests** covering TLS pinning, Direct `dataToken` rejection, Trusted Devices live/stale key cleanup & same-name key replacement, empty trust-store safety, `InfoDialog` onboarding copy, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
+* **Automated Regression Coverage (`test/` — 167 passing tests):**
+  * Expanded the suite from **118 to 167 automated tests** covering TLS pinning, Direct `dataToken` rejection, Trusted Devices live/stale key cleanup & same-name key replacement, empty trust-store safety, `HistoryDialog` 300-entry rapid scroll stability, `InfoDialog` onboarding copy, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
 
 ---
 
