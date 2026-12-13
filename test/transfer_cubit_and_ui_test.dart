@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -1106,6 +1107,141 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
 
         expect(find.text('Transfer History'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'HistoryDialog handles 300 entries with rapid scrollbar jump and tight 1.5x mobile scale cleanly',
+      (tester) async {
+        final tempDir = await tester.runAsync(
+          () => Directory.systemTemp.createTemp('daphq_hist_perf_test_'),
+        );
+        HistoryService.directoryProvider = () async => tempDir!;
+        addTearDown(() async {
+          HistoryService.directoryProvider = null;
+          await tester.runAsync(() async {
+            try {
+              await tempDir?.delete(recursive: true);
+            } catch (_) {}
+          });
+        });
+
+        final entries = List<HistoryEntryInput>.generate(
+          300,
+          (i) => HistoryEntryInput(
+            fileName: i.isEven
+                ? 'short_$i.jpg'
+                : 'Very_Long_History_Filename_${i}_Archive_Backup_2026.zip',
+            fileSizeMB: (i + 1) * 1.5,
+            direction: i.isEven ? 'send' : 'receive',
+            status: i % 10 == 0
+                ? 'failed'
+                : (i % 7 == 0 ? 'cancelled' : 'success'),
+            localPath: i % 10 == 0 ? null : r'C:\Users\Omar\Desktop\file.zip',
+          ),
+        );
+        await tester.runAsync(() => HistoryService.addEntries(entries));
+
+        final cubit = _FakeTransferCubit(TransferState(model: TransferModel()));
+        addTearDown(cubit.close);
+
+        Future<void> waitForHistoryLoaded() async {
+          for (int attempt = 0;
+              attempt < 20 &&
+                  find.byType(CircularProgressIndicator).evaluate().isNotEmpty;
+              attempt++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump();
+          }
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+        }
+
+        // Windows desktop: verify clean default Windows Scrollbar + instant uniform O(1) jump to tail
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.view.physicalSize = const Size(1100, 700);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await tester.pumpWidget(
+          _wrapWithApp(cubit: cubit, child: const HistoryDialog(isDesktop: true)),
+        );
+        await waitForHistoryLoaded();
+        await tester.pump();
+
+        final historyScrollbarFinder = find.descendant(
+          of: find.byType(HistoryDialog),
+          matching: find.byType(Scrollbar),
+        );
+        expect(historyScrollbarFinder, findsOneWidget);
+        expect(find.text('short_0.jpg'), findsOneWidget);
+
+        final scrollableState = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        final initialMax = scrollableState.position.maxScrollExtent;
+        expect(initialMax, greaterThan(10000));
+
+        // Wake the default floating desktop scrollbar thumb via initial scroll, then drag it down
+        scrollableState.position.jumpTo(120);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        final scrollbarBox = tester.getRect(historyScrollbarFinder);
+        await tester.dragFrom(
+          Offset(scrollbarBox.right - 6, scrollbarBox.top + 20),
+          Offset(0, scrollbarBox.height - 40),
+        );
+        await tester.pump();
+        expect(scrollableState.position.pixels, greaterThan(1000));
+
+        // Jump rapidly straight to the very bottom (simulating fast thumb yank)
+        scrollableState.position.jumpTo(initialMax);
+        await tester.pump();
+
+        expect(
+          find.text('Very_Long_History_Filename_299_Archive_Backup_2026.zip'),
+          findsOneWidget,
+        );
+        // With prototypeItem uniform extent, maxScrollExtent must stay exact (no drift!)
+        expect(scrollableState.position.maxScrollExtent, closeTo(initialMax, 0.01));
+        expect(tester.takeException(), isNull);
+
+        // Tight mobile viewport truly rendered at 1.5x accessibility textScale
+        debugDefaultTargetPlatformOverride = null;
+        tester.view.physicalSize = const Size(320, 540);
+        tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            designSize: const Size(320, 540),
+            child: const HistoryDialog(isDesktop: false),
+          ),
+        );
+        await waitForHistoryLoaded();
+        expect(find.text('short_0.jpg'), findsOneWidget);
+
+        final mobileScrollable = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        final mobileMax = mobileScrollable.position.maxScrollExtent;
+        mobileScrollable.position.jumpTo(mobileMax);
+        await tester.pump();
+        expect(
+          find.text('Very_Long_History_Filename_299_Archive_Backup_2026.zip'),
+          findsOneWidget,
+        );
+        expect(mobileScrollable.position.maxScrollExtent, closeTo(mobileMax, 0.01));
         expect(tester.takeException(), isNull);
       },
     );

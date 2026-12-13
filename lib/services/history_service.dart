@@ -43,10 +43,12 @@ class HistoryEntry {
         localPath: json['localPath'] as String?,
       );
 
-  String get formattedDate {
+  String get formattedDate => formattedDateAt(DateTime.now());
+
+  String formattedDateAt(DateTime now, {DateTime? yesterday}) {
     final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
-    final now = DateTime.now();
     final difference = now.difference(date);
+    final prevDay = yesterday ?? now.subtract(const Duration(days: 1));
 
     if (difference.inMinutes < 1) {
       return 'Just now';
@@ -54,7 +56,10 @@ class HistoryEntry {
       return '${difference.inMinutes}m ago';
     } else if (difference.inDays < 1 && date.day == now.day) {
       return '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
-    } else if (difference.inDays < 2 && date.day == now.subtract(const Duration(days: 1)).day) {
+    } else if (difference.inDays < 2 &&
+        date.year == prevDay.year &&
+        date.month == prevDay.month &&
+        date.day == prevDay.day) {
       return 'Yesterday';
     } else {
       return '${date.day}/${date.month}/${date.year}';

@@ -42,8 +42,10 @@ class HistoryDialog extends StatefulWidget {
 }
 
 class _HistoryDialogState extends State<HistoryDialog> {
-  List<HistoryEntry> _history = [];
+  final ScrollController _scrollController = ScrollController();
+  List<_HistoryItemView> _items = const [];
   bool _isLoading = true;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -51,16 +53,27 @@ class _HistoryDialogState extends State<HistoryDialog> {
     _loadData();
   }
 
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   Future<void> _loadData() async {
     if (!mounted) return;
+    final int seq = ++_loadSeq;
     setState(() => _isLoading = true);
     final data = await HistoryService.loadHistory();
-    if (mounted) {
-      setState(() {
-        _history = data;
-        _isLoading = false;
-      });
-    }
+    if (!mounted || seq != _loadSeq) return;
+    final now = DateTime.now();
+    final yesterday = now.subtract(const Duration(days: 1));
+    final prepared = data
+        .map((entry) => _HistoryItemView.fromEntry(entry, now, yesterday))
+        .toList(growable: false);
+    setState(() {
+      _items = prepared;
+      _isLoading = false;
+    });
   }
 
   Future<void> _clearAll() async {
@@ -181,22 +194,24 @@ class _HistoryDialogState extends State<HistoryDialog> {
       content = Dialog(
         backgroundColor: Colors.transparent,
         insetPadding: const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
-        child: Container(
-          width: (screenSize.width - 80.0).clamp(0.0, 500.0).toDouble(),
-          height: (screenSize.height - 48.0).clamp(0.0, 600.0).toDouble(),
-          decoration: BoxDecoration(
-            color: AppColors.background.withAlpha(245),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: Colors.white.withAlpha(12)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withAlpha(120),
-                blurRadius: 30,
-                offset: const Offset(0, 10),
-              ),
-            ],
+        child: RepaintBoundary(
+          child: Container(
+            width: (screenSize.width - 80.0).clamp(0.0, 500.0).toDouble(),
+            height: (screenSize.height - 48.0).clamp(0.0, 600.0).toDouble(),
+            decoration: BoxDecoration(
+              color: AppColors.background.withAlpha(245),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white.withAlpha(12)),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withAlpha(120),
+                  blurRadius: 30,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+            child: _buildMainContent(),
           ),
-          child: _buildMainContent(),
         ),
       );
     } else {
@@ -276,7 +291,7 @@ class _HistoryDialogState extends State<HistoryDialog> {
               ),
               Row(
                 children: [
-                  if (_history.isNotEmpty)
+                  if (_items.isNotEmpty)
                     IconButton(
                       icon: Icon(
                         Icons.delete_sweep_rounded,
@@ -307,17 +322,38 @@ class _HistoryDialogState extends State<HistoryDialog> {
               ? const Center(
                   child: CircularProgressIndicator(color: AppColors.primary),
                 )
-              : _history.isEmpty
+              : _items.isEmpty
               ? _buildEmptyState()
               : ListView.builder(
-                  physics: const BouncingScrollPhysics(),
+                  controller: _scrollController,
+                  physics: widget.isDesktop
+                      ? const ClampingScrollPhysics()
+                      : const BouncingScrollPhysics(),
+                  scrollCacheExtent: const ScrollCacheExtent.pixels(300),
+                  addAutomaticKeepAlives: false,
                   padding: EdgeInsets.symmetric(
                     horizontal: widget.isDesktop ? 16.0 : 16.w,
                     vertical: 10,
                   ),
-                  itemCount: _history.length,
+                  prototypeItem: _HistoryTile(
+                    item: _HistoryItemView.prototype,
+                    isDesktop: widget.isDesktop,
+                  ),
+                  itemCount: _items.length,
                   itemBuilder: (context, index) {
-                    return _buildHistoryItem(_history[index], index);
+                    final item = _items[index];
+                    final String? localPath = item.entry.localPath;
+                    return _HistoryTile(
+                      key: ValueKey<String>('${item.entry.id}#$index'),
+                      item: item,
+                      isDesktop: widget.isDesktop,
+                      onOpenFile: (item.isSuccess && localPath != null)
+                          ? () => _openFile(localPath)
+                          : null,
+                      onOpenFolder: (item.isSuccess && localPath != null)
+                          ? () => _openFolder(localPath)
+                          : null,
+                    );
                   },
                 ),
         ),
@@ -355,189 +391,250 @@ class _HistoryDialogState extends State<HistoryDialog> {
       ),
     );
   }
+}
 
-  Widget _buildHistoryItem(HistoryEntry entry, int index) {
+class _HistoryItemView {
+  final HistoryEntry entry;
+  final IconData fileIcon;
+  final String metaLabel;
+  final bool isSend;
+  final bool isSuccess;
+  final Color statusColor;
+  final IconData statusIcon;
+  final String statusText;
+
+  const _HistoryItemView({
+    required this.entry,
+    required this.fileIcon,
+    required this.metaLabel,
+    required this.isSend,
+    required this.isSuccess,
+    required this.statusColor,
+    required this.statusIcon,
+    required this.statusText,
+  });
+
+  static final _HistoryItemView prototype = _HistoryItemView(
+    entry: HistoryEntry(
+      id: '__prototype__',
+      fileName: 'Prototype_Transfer_Filename_Sample_Line_One\nSecond_Line',
+      fileSizeMB: 999.9,
+      direction: 'send',
+      status: 'success',
+      timestamp: 0,
+      localPath: 'prototype_path',
+    ),
+    fileIcon: Icons.insert_drive_file_rounded,
+    metaLabel: '999.9 MB • Yesterday',
+    isSend: true,
+    isSuccess: true,
+    statusColor: AppColors.success,
+    statusIcon: Icons.check_circle_rounded,
+    statusText: 'Completed',
+  );
+
+  factory _HistoryItemView.fromEntry(
+    HistoryEntry entry,
+    DateTime now,
+    DateTime yesterday,
+  ) {
     final bool isSend = entry.direction == 'send';
     final bool isSuccess = entry.status == 'success';
     final bool isCancelled = entry.status == 'cancelled';
 
-    Color statusColor = AppColors.success;
-    IconData statusIcon = Icons.check_circle_rounded;
-    String statusText = 'Completed';
-
-    if (!isSuccess) {
-      if (isCancelled) {
-        statusColor = const Color(0xFFFFB347);
-        statusIcon = Icons.cancel_rounded;
-        statusText = 'Cancelled';
-      } else {
-        statusColor = AppColors.danger;
-        statusIcon = Icons.error_rounded;
-        statusText = 'Failed';
-      }
+    final Color statusColor;
+    final IconData statusIcon;
+    final String statusText;
+    if (isSuccess) {
+      statusColor = AppColors.success;
+      statusIcon = Icons.check_circle_rounded;
+      statusText = 'Completed';
+    } else if (isCancelled) {
+      statusColor = const Color(0xFFFFB347);
+      statusIcon = Icons.cancel_rounded;
+      statusText = 'Cancelled';
+    } else {
+      statusColor = AppColors.danger;
+      statusIcon = Icons.error_rounded;
+      statusText = 'Failed';
     }
 
-    // Staggered entrance animation removed for performance on large lists
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      decoration: BoxDecoration(
-        color: Colors.white.withAlpha(6),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withAlpha(8)),
-      ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
+    final dateLabel = entry.formattedDateAt(now, yesterday: yesterday);
+    return _HistoryItemView(
+      entry: entry,
+      fileIcon: FileUtils.getFileIcon(entry.fileName),
+      metaLabel: '${entry.formattedSize} • $dateLabel',
+      isSend: isSend,
+      isSuccess: isSuccess,
+      statusColor: statusColor,
+      statusIcon: statusIcon,
+      statusText: statusText,
+    );
+  }
+}
+
+class _HistoryTile extends StatelessWidget {
+  final _HistoryItemView item;
+  final bool isDesktop;
+  final VoidCallback? onOpenFile;
+  final VoidCallback? onOpenFolder;
+
+  static const Color _cardBgColor = Color(0x0FFFFFFF);
+  static const Color _cardBorderColor = Color(0x14FFFFFF);
+  static const Color _hoverColor = Color(0x14448AFF);
+
+  const _HistoryTile({
+    super.key,
+    required this.item,
+    required this.isDesktop,
+    this.onOpenFile,
+    this.onOpenFolder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final Color accentColor = item.isSend
+        ? AppColors.primary
+        : AppColors.success;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: _cardBgColor,
           borderRadius: BorderRadius.circular(12),
-          hoverColor: AppColors.primary.withAlpha(8),
-          onTap: (isSuccess && entry.localPath != null)
-              ? () => _openFile(entry.localPath!)
-              : null,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: widget.isDesktop ? 14.0 : 12.w,
-              vertical: 10,
-            ),
-            child: Row(
-              children: [
-                // Premium Icon with Direction Badge
-                Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: (isSend ? AppColors.primary : AppColors.success)
-                            .withAlpha(15),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color:
-                              (isSend ? AppColors.primary : AppColors.success)
-                                  .withAlpha(30),
-                        ),
-                      ),
-                      child: Icon(
-                        FileUtils.getFileIcon(entry.fileName),
-                        color: isSend ? AppColors.primary : AppColors.success,
-                        size: widget.isDesktop ? 22 : 20.sp,
-                      ),
-                    ),
-                    Positioned(
-                      bottom: -4,
-                      right: -4,
-                      child: Container(
-                        padding: const EdgeInsets.all(3),
+          border: Border.all(color: _cardBorderColor),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            splashFactory: InkRipple.splashFactory,
+            hoverColor: _hoverColor,
+            onTap: onOpenFile,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: isDesktop ? 14.0 : 12.w,
+                vertical: 10,
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: isSend ? AppColors.primary : AppColors.success,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: AppColors.background,
-                            width: 2.5,
-                          ),
+                          color: accentColor.withAlpha(15),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: accentColor.withAlpha(30)),
                         ),
                         child: Icon(
-                          isSend
-                              ? Icons.arrow_upward_rounded
-                              : Icons.arrow_downward_rounded,
-                          color: Colors.white,
-                          size: widget.isDesktop ? 10 : 9.sp,
+                          item.fileIcon,
+                          color: accentColor,
+                          size: isDesktop ? 22 : 20.sp,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                SizedBox(width: widget.isDesktop ? 16 : 14.w),
-                // Details
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        entry.fileName,
-                        style: TextStyle(
-                          color: AppColors.textPrimary,
-                          fontWeight: FontWeight.w600,
-                          fontSize: widget.isDesktop ? 14 : 14.sp,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 4),
-                      Wrap(
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 6,
-                        runSpacing: 2,
-                        children: [
-                          Text(
-                            entry.formattedSize,
-                            style: TextStyle(
-                              color: AppColors.textMuted,
-                              fontSize: widget.isDesktop ? 12 : 11.sp,
+                      Positioned(
+                        bottom: -4,
+                        right: -4,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: accentColor,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: AppColors.background,
+                              width: 2.5,
                             ),
                           ),
-                          Container(
-                            width: 3,
-                            height: 3,
-                            decoration: BoxDecoration(
-                              color: AppColors.textMuted.withAlpha(60),
-                              shape: BoxShape.circle,
-                            ),
+                          child: Icon(
+                            item.isSend
+                                ? Icons.arrow_upward_rounded
+                                : Icons.arrow_downward_rounded,
+                            color: Colors.white,
+                            size: isDesktop ? 10 : 9.sp,
                           ),
-                          Text(
-                            entry.formattedDate,
-                            style: TextStyle(
-                              color: AppColors.textMuted,
-                              fontSize: widget.isDesktop ? 12 : 11.sp,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      // Status pill
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: statusColor.withAlpha(15),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              statusIcon,
-                              color: statusColor,
-                              size: widget.isDesktop ? 11 : 11.sp,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              statusText,
-                              style: TextStyle(
-                                color: statusColor,
-                                fontSize: widget.isDesktop ? 10 : 10.sp,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
                         ),
                       ),
                     ],
                   ),
-                ),
-                // Folder open icon
-                if (isSuccess && entry.localPath != null)
-                  IconButton(
-                    icon: Icon(
-                      Icons.folder_open_rounded,
-                      color: AppColors.primaryLight.withAlpha(120),
-                      size: widget.isDesktop ? 20 : 20.sp,
+                  SizedBox(width: isDesktop ? 16 : 14.w),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item.entry.fileName,
+                          style: TextStyle(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: isDesktop ? 14 : 14.sp,
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          item.metaLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: AppColors.textMuted,
+                            fontSize: isDesktop ? 12 : 11.sp,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: item.statusColor.withAlpha(15),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                item.statusIcon,
+                                color: item.statusColor,
+                                size: isDesktop ? 11 : 11.sp,
+                              ),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  item.statusText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: item.statusColor,
+                                    fontSize: isDesktop ? 10 : 10.sp,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
-                    tooltip: 'Show in folder',
-                    onPressed: () => _openFolder(entry.localPath!),
                   ),
-              ],
+                  if (onOpenFolder != null)
+                    IconButton(
+                      icon: Icon(
+                        Icons.folder_open_rounded,
+                        color: AppColors.primaryLight.withAlpha(120),
+                        size: isDesktop ? 20 : 20.sp,
+                      ),
+                      tooltip: 'Show in folder',
+                      onPressed: onOpenFolder,
+                    ),
+                ],
+              ),
             ),
           ),
         ),
