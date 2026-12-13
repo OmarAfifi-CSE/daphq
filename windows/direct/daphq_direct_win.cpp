@@ -605,6 +605,33 @@ std::string SanitizeStableDirectTag(const char* raw) {
   return out;
 }
 
+std::string DeriveStableDirectPsk(const std::string& clean_tag) {
+  static constexpr char kAlphabet[] =
+      "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  static constexpr size_t kAlphabetLen = sizeof(kAlphabet) - 1;
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+  const std::string seed = "DaphqDirectPskV1:" + clean_tag;
+  for (unsigned char c : seed) {
+    h1 ^= c;
+    h1 *= 1099511628211ULL;
+    h2 = (h2 ^ c) * 0xff51afd7ed558ccdULL;
+    h2 ^= h2 >> 33;
+  }
+  std::string out;
+  out.reserve(12);
+  uint64_t state = h1 ^ (h2 << 1);
+  for (int i = 0; i < 12; ++i) {
+    state += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= z >> 31;
+    out.push_back(kAlphabet[z % kAlphabetLen]);
+  }
+  return out;
+}
+
 bool CapsEqual(const DaphqRadioCapabilities& a, const DaphqRadioCapabilities& b) {
   return a.has_wifi == b.has_wifi &&
          a.has_ble == b.has_ble &&
@@ -1441,33 +1468,6 @@ void daphq_direct_stop_ble_discovery(void* handle) {
     if (link_c && has_l_token) link_c.WriteRequested(l_token);
     if (provider) provider.StopAdvertising();
   } catch (...) {}
-}
-
-static std::string DeriveStableDirectPsk(const std::string& clean_tag) {
-  static constexpr char kAlphabet[] =
-      "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  static constexpr size_t kAlphabetLen = sizeof(kAlphabet) - 1;
-  uint64_t h1 = 14695981039346656037ULL;
-  uint64_t h2 = 0x9e3779b97f4a7c15ULL;
-  const std::string seed = "DaphqDirectPskV1:" + clean_tag;
-  for (unsigned char c : seed) {
-    h1 ^= c;
-    h1 *= 1099511628211ULL;
-    h2 = (h2 ^ c) * 0xff51afd7ed558ccdULL;
-    h2 ^= h2 >> 33;
-  }
-  std::string out;
-  out.reserve(12);
-  uint64_t state = h1 ^ (h2 << 1);
-  for (int i = 0; i < 12; ++i) {
-    state += 0x9e3779b97f4a7c15ULL;
-    uint64_t z = state;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    z ^= z >> 31;
-    out.push_back(kAlphabet[z % kAlphabetLen]);
-  }
-  return out;
 }
 
 DaphqDirectHostInfo daphq_direct_start_host(
