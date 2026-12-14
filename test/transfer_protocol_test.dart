@@ -3739,5 +3739,156 @@ void main() {
         );
       },
     );
+
+    test(
+      'E2E sendDirectControl serializes senderCanHost5g over real TLS and ReceiverController parses it into DirectControlRequest',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_5g_ctrl_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final txId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'tx')),
+        ).loadOrCreate();
+        final rxId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'rx')),
+        ).loadOrCreate();
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        DirectControlRequest? observedReq;
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'PhoneRx',
+            port: 0,
+            tlsContext: rxId.createServerContext(),
+            localIdentity: rxId,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            onUpdate: (_) {},
+            onDirectControlRequest: (req) async {
+              observedReq = req;
+              return <String, dynamic>{'ok': true, 'echoed5g': req.senderCanHost5g};
+            },
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          final resp = await sendDirectControl(
+            host: '127.0.0.1',
+            port: port,
+            localIdentity: txId,
+            localDeviceName: 'Omar-PC',
+            localPort: 62004,
+            action: 'startHostAndWait',
+            expectedPeerFingerprint: rxId.certFingerprint,
+            senderCanHost5g: true,
+          );
+          expect(resp['ok'], isTrue);
+          expect(resp['echoed5g'], isTrue);
+          expect(observedReq, isNotNull);
+          expect(observedReq!.isIdentityVerified, isTrue);
+          expect(observedReq!.senderCanHost5g, isTrue);
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
+
+    test(
+      'E2E resolveDirectFrequency propagates delayed 5GHz frequency and failReverseSetup ignores stale expectedTransferSeq',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_freq_seq_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final txId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'tx')),
+        ).loadOrCreate();
+        final rxId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'rx')),
+        ).loadOrCreate();
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+        final srcFile = File(p.join(root.path, 'freq_test.bin'))
+          ..writeAsBytesSync(
+            Uint8List.fromList(List<int>.generate(64 * 1024, (i) => i & 0xFF)),
+          );
+
+        final sender = SenderController();
+        final listening = Completer<int>();
+        int? receiverReportedFreq;
+        int? senderReportedFreq;
+
+        final sendFuture = sender.sendData(
+          paths: [srcFile.path],
+          targetIp: '127.0.0.1',
+          port: 0,
+          targetDeviceName: 'WinHost',
+          senderDeviceName: 'AndroidTx',
+          useTls: true,
+          localIdentity: txId,
+          expectedPeerFingerprint: rxId.certFingerprint,
+          listenForReverseReceiver: true,
+          directFrequencyProvider: () => null,
+          resolveDirectFrequency: () async {
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            return 5180;
+          },
+          onPeerReportedFrequency: (f) => senderReportedFreq = f,
+          onReverseListening: (boundPort) {
+            if (!listening.isCompleted) listening.complete(boundPort);
+          },
+          onUpdate: (_) {},
+        );
+
+        final reversePort =
+            await listening.future.timeout(const Duration(seconds: 5));
+        // Stale sequence from an earlier cancelled transfer must NOT abort active reverse setup!
+        final activeSeq = sender.activeTransferSeq;
+        sender.failReverseSetup(
+          'Stale earlier transfer aborted',
+          null,
+          activeSeq - 1,
+        );
+
+        final receiver = ReceiverController();
+        await receiver.acceptReverseTransfer(
+          senderIp: '127.0.0.1',
+          port: reversePort,
+          saveDirectory: recvDir.path,
+          deviceName: 'WinHost',
+          useTls: true,
+          expectedSenderFingerprint: txId.certFingerprint,
+          localIdentity: rxId,
+          directFrequencyMhz: 5180,
+          onPeerReportedFrequency: (f) => receiverReportedFreq = f,
+          freeBytesProvider: () async => 1024 * 1024 * 1024,
+          onUpdate: (_) {},
+          onRequestAuthV2: (req) async => req.isIdentityVerified,
+        );
+
+        await sendFuture.timeout(const Duration(seconds: 10));
+        await receiver.waitForPendingFinalAck().timeout(
+          const Duration(seconds: 5),
+        );
+
+        expect(receiverReportedFreq, 5180);
+        expect(senderReportedFreq, 5180);
+        expect(
+          File(p.join(recvDir.path, 'freq_test.bin')).readAsBytesSync(),
+          equals(srcFile.readAsBytesSync()),
+        );
+      },
+    );
   });
 }

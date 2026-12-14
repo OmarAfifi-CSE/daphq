@@ -137,6 +137,7 @@ class _V2FileTarget {
               await _raf!.flush();
               await _raf!.close();
               _raf = null;
+              if (_aborted) break;
               await File(partialPath).rename(targetPath);
               _finalized = true;
               onPartialFinalized(partialPath);
@@ -150,18 +151,22 @@ class _V2FileTarget {
           await Directory(p.dirname(targetPath)).create(recursive: true);
           _dirEnsured = true;
         }
+        if (_aborted) break;
         if (_raf == null) {
           _partialTouched = true;
           onPartialCreated(partialPath);
           _raf = await File(partialPath).open(mode: FileMode.write);
           _lastWriteCursor = 0;
         }
+        if (_aborted) break;
         if (_lastWriteCursor != batch.offset) {
           await _raf!.setPosition(batch.offset);
         }
         for (final part in batch.parts) {
+          if (_aborted) break;
           await _raf!.writeFrom(part);
         }
+        if (_aborted) break;
         _writtenBytes += batch.totalBytes;
         _lastWriteCursor = batch.offset + batch.totalBytes;
         onBytesWritten?.call(batch.totalBytes);
@@ -556,6 +561,7 @@ class ReceiverController {
     Future<Map<String, dynamic>> Function(DirectControlRequest request)?
         onDirectControlRequest,
     int? Function()? directFrequencyProvider,
+    Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
@@ -633,6 +639,7 @@ class ReceiverController {
             localIdentity: localIdentity,
             isTlsConnection: tlsContext != null,
             directFrequencyProvider: directFrequencyProvider,
+            resolveDirectFrequency: resolveDirectFrequency,
             isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
             onPeerReportedFrequency: onPeerReportedFrequency,
             isBusyProvider: isBusyProvider,
@@ -877,6 +884,7 @@ class ReceiverController {
     required DeviceIdentity? localIdentity,
     required bool isTlsConnection,
     int? Function()? directFrequencyProvider,
+    Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
@@ -977,6 +985,7 @@ class ReceiverController {
         localIdentity: localIdentity,
         isTlsConnection: isTlsConnection,
         directFrequencyProvider: directFrequencyProvider,
+        resolveDirectFrequency: resolveDirectFrequency,
         isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
         onPeerReportedFrequency: onPeerReportedFrequency,
         maxParallelStreams: maxParallelStreams,
@@ -1109,6 +1118,7 @@ class ReceiverController {
     required DeviceIdentity? localIdentity,
     required bool isTlsConnection,
     int? Function()? directFrequencyProvider,
+    Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     required int maxParallelStreams,
@@ -1127,9 +1137,9 @@ class ReceiverController {
     final Stopwatch stopwatch = Stopwatch();
     _V2ReceiveSession? v2Session;
 
+    final List<Future<void>> closeFutures = [];
     try {
       bool isRejected = false;
-      final List<Future<void>> closeFutures = [];
 
       lastReceivedMetadata = metadata;
       originalName = metadata["fileName"]?.toString();
@@ -1489,7 +1499,18 @@ class ReceiverController {
         }
       }
 
-      final int? readyFreqMhz = directFrequencyProvider?.call();
+      int? readyFreqMhz = directFrequencyProvider?.call();
+      if ((readyFreqMhz == null || readyFreqMhz <= 0) &&
+          resolveDirectFrequency != null) {
+        try {
+          readyFreqMhz = await resolveDirectFrequency();
+        } catch (_) {}
+      }
+      if (_isCancelled || _isActiveTransferCancelled) {
+        throw _activeTransferCancelReason ??
+            _cancelReason ??
+            'Transfer Cancelled';
+      }
       final int? readyFastDataPort = v2Session?.fastDataServer?.port;
       try {
         client.write(
@@ -1544,9 +1565,9 @@ class ReceiverController {
           for (var w = 0; w < acceptedStreams; w++) {
             final workerIdx = w;
             unawaited(() async {
+              Socket? workerSocket;
               try {
-                final Socket workerSocket =
-                    await connectFastDataWithTlsFallback(
+                workerSocket = await connectFastDataWithTlsFallback(
                   host: reverseConnectTarget.ip,
                   primaryPort: reverseConnectTarget.port,
                   useTls: reverseConnectTarget.useTls,
@@ -1554,6 +1575,10 @@ class ReceiverController {
                   expectedPeerFingerprint:
                       reverseConnectTarget.expectedFingerprint,
                   fastDataPort: useFastRawData ? fastDataPort : null,
+                  isAborted: () =>
+                      activeV2.aborted ||
+                      _isCancelled ||
+                      _isActiveTransferCancelled,
                 );
                 workerSocket.write(
                   '${jsonEncode({
@@ -1569,13 +1594,22 @@ class ReceiverController {
                   })}\n',
                 );
                 await workerSocket.flush();
+                final sock = workerSocket;
+                workerSocket = null;
                 await activeV2.runWorkerConnection(
-                  socket: workerSocket,
-                  reader: BufferedSocketReader(workerSocket),
+                  socket: sock,
+                  reader: BufferedSocketReader(sock),
                 );
               } catch (e) {
+                try {
+                  workerSocket?.destroy();
+                } catch (_) {}
                 if (!activeV2.aborted && !activeV2.completedCleanly) {
-                  await activeV2.abort();
+                  if (_isCancelled || _isActiveTransferCancelled) {
+                    await activeV2.abort();
+                  } else {
+                    activeV2.notifyWriteError(e);
+                  }
                 }
               }
             }());
@@ -1630,7 +1664,16 @@ class ReceiverController {
           ),
         );
 
-        await v2Session.finalizeAndVerify();
+        try {
+          await v2Session.finalizeAndVerify();
+        } catch (e) {
+          if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
+            throw _activeTransferCancelReason ??
+                _cancelReason ??
+                'Transfer Cancelled';
+          }
+          rethrow;
+        }
 
         if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
           throw _activeTransferCancelReason ??
@@ -1693,7 +1736,10 @@ class ReceiverController {
 
         Future<void> processPayloadChunk(Uint8List chunk) async {
           int offset = 0;
-          while (offset < chunk.length && currentFileIndex < rawFiles.length) {
+          while (offset < chunk.length &&
+              currentFileIndex < rawFiles.length &&
+              !_isCancelled &&
+              !_isActiveTransferCancelled) {
             final fileMeta = rawFiles[currentFileIndex];
             final int targetSize = fileMeta["size"] as int;
 
@@ -1961,6 +2007,11 @@ class ReceiverController {
             'Transfer Cancelled';
       }
 
+      // Payload is durably finalized on disk; detach active control handles
+      // before sending the final ACK so a late cancel tap cannot corrupt the
+      // closing ACK socket or turn a finished transfer into REJECTED.
+      if (identical(_activeClient, client)) _activeClient = null;
+      if (identical(_activeClientReader, reader)) _activeClientReader = null;
       await _sendFinalAckAndClose(client, reader);
 
       stopwatch.stop();
@@ -2086,6 +2137,12 @@ class ReceiverController {
         if (v2Session != null && !v2Session.completedCleanly) {
           await v2Session.abort();
         }
+        if (closeFutures.isNotEmpty) {
+          await Future.wait(
+            closeFutures.map((f) => f.catchError((_) {})),
+          );
+          closeFutures.clear();
+        }
         for (final partial in _activePartialPaths.toList()) {
           await _safeDeleteFileAsync(partial);
         }
@@ -2179,6 +2236,11 @@ class ReceiverController {
   }) async {
     while (currentFileIndex < files.length &&
         (files[currentFileIndex]["size"] as int) == 0) {
+      if (_isCancelled || _isActiveTransferCancelled) {
+        throw _activeTransferCancelReason ??
+            _cancelReason ??
+            'Transfer Cancelled';
+      }
       final zeroMeta = files[currentFileIndex];
       final zeroPath = _resolveContainmentCheckedPath(
         saveDirectory,
@@ -2186,7 +2248,7 @@ class ReceiverController {
       );
       final parentPath = p.dirname(zeroPath);
       if (!createdDirs.contains(parentPath)) {
-        Directory(parentPath).createSync(recursive: true);
+        await Directory(parentPath).create(recursive: true);
         createdDirs.add(parentPath);
       }
       final partialPath = '$zeroPath.daphq-partial';
@@ -2214,10 +2276,18 @@ class ReceiverController {
   }) async {
     final pf = File(partialPath);
     try {
+      if (_isCancelled || _isActiveTransferCancelled) {
+        await _safeDeleteFileAsync(partialPath);
+        return;
+      }
       await pf.writeAsBytes(bytes, flush: false);
-      pf.renameSync(targetPath);
+      if (_isCancelled || _isActiveTransferCancelled) {
+        await _safeDeleteFileAsync(partialPath);
+        return;
+      }
+      await pf.rename(targetPath);
     } catch (_) {
-      _safeDeleteFile(partialPath);
+      await _safeDeleteFileAsync(partialPath);
       rethrow;
     } finally {
       _activePartialPaths.remove(partialPath);
@@ -2232,9 +2302,13 @@ class ReceiverController {
     final pf = File(partialPath);
     try {
       await sink.close();
-      pf.renameSync(targetPath);
+      if (_isCancelled || _isActiveTransferCancelled) {
+        await _safeDeleteFileAsync(partialPath);
+        return;
+      }
+      await pf.rename(targetPath);
     } catch (_) {
-      _safeDeleteFile(partialPath);
+      await _safeDeleteFileAsync(partialPath);
       rethrow;
     } finally {
       if (identical(_activePartialPath, partialPath)) {
@@ -2242,13 +2316,6 @@ class ReceiverController {
       }
       _activePartialPaths.remove(partialPath);
     }
-  }
-
-  static void _safeDeleteFile(String path) {
-    try {
-      final f = File(path);
-      if (f.existsSync()) f.deleteSync();
-    } catch (_) {}
   }
 
   static Future<void> _safeDeleteFileAsync(String path) async {
@@ -2415,6 +2482,10 @@ class ReceiverController {
     Socket client,
     BufferedSocketReader reader,
   ) async {
+    if (_closingFinalAckSocket != null &&
+        !identical(_closingFinalAckSocket, client)) {
+      await abortPendingFinalAck();
+    }
     try {
       client.write('${jsonEncode({"s": "d"})}\n');
       await client.flush().timeout(
@@ -2426,35 +2497,52 @@ class ReceiverController {
         onTimeout: () {},
       );
       if (!reader.isClosed) {
-        await Future.any<void>(<Future<void>>[
-          reader.closedFuture,
-          Future<void>.delayed(const Duration(milliseconds: 150)),
-        ]);
+        final inlineDone = Completer<void>();
+        final inlineTimer = Timer(const Duration(milliseconds: 150), () {
+          if (!inlineDone.isCompleted) inlineDone.complete();
+        });
+        unawaited(
+          reader.closedFuture.then((_) {
+            if (!inlineDone.isCompleted) inlineDone.complete();
+          }),
+        );
+        await inlineDone.future;
+        inlineTimer.cancel();
       }
-      if (reader.isClosed) return;
+      if (reader.isClosed) {
+        _hasPendingFinalAck = false;
+        _pendingFinalAckFuture = Future<void>.value();
+        return;
+      }
     } catch (_) {
+      _hasPendingFinalAck = false;
+      _pendingFinalAckFuture = Future<void>.value();
       return;
     }
 
-    if (_closingFinalAckSocket != null &&
-        !identical(_closingFinalAckSocket, client)) {
-      await abortPendingFinalAck();
-    }
     final int seq = ++_finalAckSeq;
     _closingFinalAckSocket = client;
     _closingFinalAckReader = reader;
     _hasPendingFinalAck = true;
 
     Future<void> finishFinalAck() async {
+      Timer? lingerTimer;
       try {
         if (!reader.isClosed) {
-          await Future.any<void>(<Future<void>>[
-            reader.closedFuture,
-            Future<void>.delayed(const Duration(milliseconds: 2500)),
-          ]);
+          final done = Completer<void>();
+          lingerTimer = Timer(const Duration(milliseconds: 2500), () {
+            if (!done.isCompleted) done.complete();
+          });
+          unawaited(
+            reader.closedFuture.then((_) {
+              if (!done.isCompleted) done.complete();
+            }),
+          );
+          await done.future;
         }
       } catch (_) {
       } finally {
+        lingerTimer?.cancel();
         if (seq == _finalAckSeq) {
           _hasPendingFinalAck = false;
         }

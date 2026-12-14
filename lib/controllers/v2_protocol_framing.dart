@@ -329,17 +329,26 @@ Future<Socket> connectFastDataWithTlsFallback({
   required Duration timeout,
   String? expectedPeerFingerprint,
   int? fastDataPort,
+  bool Function()? isAborted,
 }) async {
-  Future<Socket> connectPrimary() => connectTransferSocket(
-    host: host,
-    port: primaryPort,
-    useTls: useTls,
-    timeout: timeout,
-    expectedPeerFingerprint: expectedPeerFingerprint,
-  );
+  Future<Socket> connectPrimary() {
+    if (isAborted?.call() ?? false) {
+      throw 'Transfer Cancelled';
+    }
+    return connectTransferSocket(
+      host: host,
+      port: primaryPort,
+      useTls: useTls,
+      timeout: timeout,
+      expectedPeerFingerprint: expectedPeerFingerprint,
+    );
+  }
 
   if (fastDataPort == null || fastDataPort <= 0) {
     return connectPrimary();
+  }
+  if (isAborted?.call() ?? false) {
+    throw 'Transfer Cancelled';
   }
   try {
     return await connectTransferSocket(
@@ -349,8 +358,10 @@ Future<Socket> connectFastDataWithTlsFallback({
       timeout: timeout,
     );
   } on SocketException {
+    if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
     return connectPrimary();
   } on TimeoutException {
+    if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
     return connectPrimary();
   }
 }

@@ -67,6 +67,7 @@ class SenderController {
     Duration reverseConnectTimeout = const Duration(seconds: 30),
     void Function(int boundPort)? onReverseListening,
     int? Function()? directFrequencyProvider,
+    Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
@@ -627,7 +628,14 @@ class SenderController {
         );
       }
 
-      final int? senderFreqMhz = directFrequencyProvider?.call();
+      int? senderFreqMhz = directFrequencyProvider?.call();
+      if ((senderFreqMhz == null || senderFreqMhz <= 0) &&
+          resolveDirectFrequency != null) {
+        try {
+          senderFreqMhz = await resolveDirectFrequency();
+        } catch (_) {}
+      }
+      if (isTransferAborted()) throw "Transfer Cancelled";
       if (senderFreqMhz != null && senderFreqMhz > 0) {
         metadata["freqMhz"] = senderFreqMhz;
       }
@@ -708,11 +716,12 @@ class SenderController {
               }
             } catch (_) {}
           },
-          onError: (_) => _handleControlChannelDisconnect(
+          onError: (err) => _handleControlChannelDisconnect(
             transferSeq: myTransferSeq,
             readyCompleter: readyCompleter,
             doneCompleter: doneCompleter,
             controlSocket: controlSocket,
+            disconnectError: err,
           ),
           onDone: () => _handleControlChannelDisconnect(
             transferSeq: myTransferSeq,
@@ -865,6 +874,13 @@ class SenderController {
             : 1024 * 1024;
         final stealer = ChunkWorkStealer(fileList, chunkSize: workerChunkSize);
 
+        bool sessionAborted = false;
+        Object? firstWorkerError;
+        bool isWorkerAborted() =>
+            _isCancelled ||
+            sessionAborted ||
+            myTransferSeq != _activeTransferSeq;
+
         Future<Socket> acquireWorkerSocket(int workerIdx) async {
           if (listenForReverseReceiver) {
             if (localReverseUnclaimedData.isNotEmpty) {
@@ -898,27 +914,28 @@ class SenderController {
             ),
             expectedPeerFingerprint: observedPeerFp,
             fastDataPort: useFastDataPort ? readyDataPort : null,
+            isAborted: isWorkerAborted,
           );
-          sock.write(
-            '${jsonEncode({
-              "v": 2,
-              "role": "data",
-              "sessionId": sessionId,
-              "workerIndex": workerIdx,
-              if (readyDataToken != null && readyDataToken.isNotEmpty)
-                "dataToken": readyDataToken,
-            })}\n',
-          );
-          await flushWithTimeout(sock, isAborted: isTransferAborted);
-          return sock;
+          try {
+            sock.write(
+              '${jsonEncode({
+                "v": 2,
+                "role": "data",
+                "sessionId": sessionId,
+                "workerIndex": workerIdx,
+                if (readyDataToken != null && readyDataToken.isNotEmpty)
+                  "dataToken": readyDataToken,
+              })}\n',
+            );
+            await flushWithTimeout(sock, isAborted: isWorkerAborted);
+            return sock;
+          } catch (_) {
+            try {
+              sock.destroy();
+            } catch (_) {}
+            rethrow;
+          }
         }
-
-        bool sessionAborted = false;
-        Object? firstWorkerError;
-        bool isWorkerAborted() =>
-            _isCancelled ||
-            sessionAborted ||
-            myTransferSeq != _activeTransferSeq;
 
         void abortWorkersImmediately(Object error) {
           sessionAborted = true;
@@ -1066,13 +1083,19 @@ class SenderController {
           }),
         );
         if (firstWorkerError != null) {
-          // If a data worker saw a TCP reset/abort just milliseconds before the
-          // TLS control channel delivered REJECTED (CANCELLED), give control a
-          // brief grace window so the sender reports a clean peer cancellation
-          // instead of a false "Wi-Fi connection was interrupted" failure.
+          // If a data worker saw a peer reset / Winsock abort (10053) just
+          // milliseconds before TLS control delivered REJECTED (CANCELLED),
+          // wait briefly for the control channel so a real peer cancellation
+          // isn't misreported as a Wi-Fi failure (while non-reset network
+          // errors like ENETUNREACH 101 skip the grace wait).
+          final bool workerLooksLikePeerAbort =
+              firstWorkerError is SocketException &&
+              (isSocketPeerReset(firstWorkerError as SocketException) ||
+                  (firstWorkerError as SocketException).osError?.errorCode ==
+                      10053);
           if (!_isCancelled &&
               !_wasRejectedByReceiver &&
-              firstWorkerError is SocketException &&
+              workerLooksLikePeerAbort &&
               !doneCompleter.isCompleted) {
             try {
               await doneCompleter.future.timeout(
@@ -1395,6 +1418,7 @@ class SenderController {
     required Completer<Map<String, dynamic>> readyCompleter,
     required Completer<void> doneCompleter,
     Socket? controlSocket,
+    Object? disconnectError,
   }) {
     if (transferSeq != _activeTransferSeq) {
       try {
@@ -1411,21 +1435,28 @@ class SenderController {
     if (readyCompleter.isCompleted && doneCompleter.isCompleted) {
       return;
     }
-    if (readyCompleter.isCompleted && !doneCompleter.isCompleted) {
+    final bool isHardNetworkFailure =
+        disconnectError is SocketException &&
+        !isSocketPeerReset(disconnectError);
+    if (readyCompleter.isCompleted &&
+        !doneCompleter.isCompleted &&
+        !isHardNetworkFailure) {
       _isCancelled = true;
       _cancelReason ??=
           "Transfer cancelled by ${_currentTargetDeviceName ?? 'the other device'}";
     }
+    final Object abortErr =
+        isHardNetworkFailure ? disconnectError : "Receiver disconnected.";
     _abortInflightTransport(
-      "Receiver disconnected.",
+      abortErr,
       transferSeq: transferSeq,
       controlSocket: controlSocket,
     );
     if (!readyCompleter.isCompleted) {
-      readyCompleter.completeError("Receiver disconnected.");
+      readyCompleter.completeError(abortErr);
     }
     if (!doneCompleter.isCompleted) {
-      doneCompleter.completeError("Receiver disconnected.");
+      doneCompleter.completeError(abortErr);
     }
   }
 
@@ -1590,10 +1621,22 @@ class SenderController {
     unclaimed.add(sock);
   }
 
+  /// Monotonic session sequence for the currently running transfer.
+  int get activeTransferSeq => _activeTransferSeq;
+
   /// Fails a pending reverse-connect listener setup without marking the
   /// transfer as user-cancelled, so pre-bytes Direct fallback to Router LAN
-  /// remains intact.
-  void failReverseSetup(Object error, [StackTrace? stackTrace]) {
+  /// remains intact. When [expectedTransferSeq] is supplied, stale calls from
+  /// a cancelled prior transfer are ignored safely.
+  void failReverseSetup(
+    Object error, [
+    StackTrace? stackTrace,
+    int? expectedTransferSeq,
+  ]) {
+    if (expectedTransferSeq != null &&
+        expectedTransferSeq != _activeTransferSeq) {
+      return;
+    }
     if (_reverseControlCompleter != null &&
         !_reverseControlCompleter!.isCompleted) {
       _reverseControlCompleter!.completeError(error, stackTrace);
