@@ -1396,25 +1396,38 @@ class DirectFabricHandler(
                         psk = softCfg?.passphrase
                         if (Build.VERSION.SDK_INT >= 36) {
                             val chans = softCfg?.channels
-                            var has5 = false
+                            var hasPure5 = false
+                            var hasExplicit5Channel = false
                             var freq5 = 0
                             var freq2 = 0
                             if (chans != null && chans.size() > 0) {
                                 for (i in 0 until chans.size()) {
                                     val band = chans.keyAt(i)
                                     val chNum = chans.valueAt(i)
-                                    if ((band and android.net.wifi.SoftApConfiguration.BAND_5GHZ) != 0) {
-                                        has5 = true
-                                        val resolved = resolveChannelFrequencyMhz(2, chNum)
-                                        if (resolved > 0 && freq5 == 0) freq5 = resolved
+                                    val includes5 =
+                                        (band and android.net.wifi.SoftApConfiguration.BAND_5GHZ) != 0
+                                    val includes2 =
+                                        (band and android.net.wifi.SoftApConfiguration.BAND_2GHZ) != 0
+                                    if (includes5 && !includes2) {
+                                        hasPure5 = true
                                     }
-                                    if ((band and android.net.wifi.SoftApConfiguration.BAND_2GHZ) != 0) {
+                                    if (includes5) {
+                                        val resolved = resolveChannelFrequencyMhz(2, chNum)
+                                        if (resolved > 0 && freq5 == 0) {
+                                            freq5 = resolved
+                                            hasExplicit5Channel = true
+                                        }
+                                    }
+                                    if (includes2) {
                                         val resolved = resolveChannelFrequencyMhz(1, chNum)
                                         if (resolved > 0 && freq2 == 0) freq2 = resolved
                                     }
                                 }
                             }
-                            if (band5Only && (!has5 || (freq5 == 0 && freq2 > 0))) {
+                            // Reject when band5Only is required and the OS returned neither
+                            // a dedicated BAND_5GHZ entry (including true DBS dual-entry) nor
+                            // a resolved 5GHz channel (blocks ambiguous dual-band auto 2.4/5).
+                            if (band5Only && !hasPure5 && !hasExplicit5Channel) {
                                 failStageOnce()
                                 return
                             }
@@ -1729,10 +1742,15 @@ class DirectFabricHandler(
 
             fun onNetLost() {
                 val isCurrent = synchronized(networkLock) {
-                    activeNetworkCallback === callbackRef && activeNetworkSessionId == mySessionId
+                    val match =
+                        activeNetworkCallback === callbackRef &&
+                            activeNetworkSessionId == mySessionId
+                    if (match) {
+                        unregisterActiveNetworkCallbackLocked()
+                    }
+                    match
                 }
                 if (!isCurrent) return
-                cm.bindProcessToNetwork(null)
                 emitEvent(mapOf("type" to "p2pState", "state" to "disconnected"))
                 finish(null)
             }

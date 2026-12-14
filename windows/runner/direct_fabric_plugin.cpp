@@ -653,6 +653,12 @@ struct DirectFabricPlugin::Impl : public std::enable_shared_from_this<Impl> {
     if (!target_req_id.empty()) {
       map[EncodableValue("targetRequestId")] = EncodableValue(target_req_id);
     }
+    const auto sender_5g_it = obj.find("senderCanHost5g");
+    if (sender_5g_it != obj.end() &&
+        sender_5g_it->second.kind == JsonKind::kBool) {
+      map[EncodableValue("senderCanHost5g")] =
+          EncodableValue(sender_5g_it->second.bool_val);
+    }
     s->EmitEvent(map);
   }
 };

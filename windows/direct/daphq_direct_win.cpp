@@ -1566,6 +1566,21 @@ DaphqDirectHostInfo daphq_direct_start_host(
           winrt::to_string(orig_psk) == psk &&
           (!using_5g || orig_band == TetheringWiFiBand::FiveGigahertz);
       if (!config_matches) {
+        // If a stale DIRECT-DQ-* hotspot was left On from a prior unclean exit
+        // with mismatched band/PSK, stop it cleanly before reconfiguring AP.
+        if (tethering.TetheringOperationalState() ==
+            TetheringOperationalState::On) {
+          tethering.StopTetheringAsync().get();
+          for (int i = 0;
+               i < 16 &&
+               !ctx->aborted.load() &&
+               tethering.TetheringOperationalState() ==
+                   TetheringOperationalState::InTransition;
+               ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+          }
+          if (ctx->aborted.load()) return info;
+        }
         tethering_for_restore = tethering;
         restore_orig_ssid = orig_ssid;
         restore_orig_psk = orig_psk;
