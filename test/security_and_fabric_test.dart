@@ -454,9 +454,9 @@ void main() {
       expect(plan.strategy, LinkExecutionStrategy.lanTriggeredDirectP2p);
       expect(plan.useTls, isTrue);
       expect(plan.parallelStreams, 4);
-      // Android hosts Direct group to avoid OS Wi-Fi picker popups while Windows
-      // connects as STA client and dials TCP outbound.
-      expect(plan.shouldLocalHostDirectGroup, isTrue);
+      // Windows hosts 5GHz Mobile Hotspot when capable for guaranteed 5GHz
+      // throughput while Windows still dials TCP outbound (reverseConnect=true).
+      expect(plan.shouldLocalHostDirectGroup, isFalse);
       expect(plan.useReverseConnect, isTrue);
 
       // When the peer is already on a manual Windows Mobile Hotspot subnet (192.168.137.x),
@@ -472,7 +472,7 @@ void main() {
       expect(hotspotPlan.reason, 'Direct Hotspot');
     });
 
-    test('escalates to BLE Direct P2P with Android GO host + Windows Reverse-Connect and falls back to Windows host if Android lacks Direct', () {
+    test('escalates to BLE Direct P2P with Windows 5GHz host + Reverse-Connect and falls back to Android host if Windows lacks 5GHz', () {
       const evaluator = SmartLinkEvaluator();
       const androidLocal = LocalRadioCapabilities(
         hasWifi: true,
@@ -504,7 +504,7 @@ void main() {
       expect(plan.strategy, LinkExecutionStrategy.bleTriggeredDirectP2p);
       expect(plan.useTls, isTrue);
       expect(plan.parallelStreams, 4);
-      expect(plan.shouldLocalHostDirectGroup, isTrue);
+      expect(plan.shouldLocalHostDirectGroup, isFalse);
       expect(plan.useReverseConnect, isTrue);
 
       const clientOnlyAndroid = LocalRadioCapabilities(
@@ -559,7 +559,7 @@ void main() {
       expect(offlinePlan.useReverseConnect, isTrue);
     });
 
-    test('prefers Android Direct host over Windows Mobile Hotspot and falls back to Windows host when Android lacks Direct', () {
+    test('prefers Windows 5GHz Mobile Hotspot over Android Direct host and falls back to Android host when Windows lacks 5GHz', () {
       const evaluator = SmartLinkEvaluator();
       const winLocal = LocalRadioCapabilities(
         hasWifi: true,
@@ -589,7 +589,7 @@ void main() {
       );
 
       expect(plan.strategy, LinkExecutionStrategy.lanTriggeredDirectP2p);
-      expect(plan.shouldLocalHostDirectGroup, isFalse);
+      expect(plan.shouldLocalHostDirectGroup, isTrue);
       expect(plan.useReverseConnect, isFalse);
       expect(plan.parallelStreams, 4);
 
@@ -1005,7 +1005,7 @@ void main() {
         localCaps: const LocalRadioCapabilities(
           hasWifi: true,
           hasBle: true,
-          canHostDirect5g: true,
+          canHostDirect5g: false,
           localPlatform: PeerPlatform.windows,
         ),
         localPeerId: '0000-win-id',

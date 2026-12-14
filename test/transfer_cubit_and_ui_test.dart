@@ -2122,5 +2122,141 @@ void main() {
         expect(dialog.scrollable, isTrue);
       },
     );
+
+    testWidgets(
+      'TransferProgressView hides 0.0 MB/s outside active byte transfer and never flashes danger red during idle or dismiss animations',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            model: TransferModel(
+              phase: TransferPhase.waitingAuth,
+              status: 'Switching to Wi-Fi network...',
+              fileName: 'Daphq-v3.1.0.apk',
+              speed: 0.0,
+            ),
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            child: BlocSelector<TransferCubit, TransferState, bool>(
+              selector: (s) => s.showProgressView,
+              builder: (context, showProgress) {
+                return AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 300),
+                  child: showProgress
+                      ? const TransferProgressView(
+                          key: ValueKey('progress'),
+                          isDesktop: false,
+                        )
+                      : const SizedBox.shrink(key: ValueKey('home')),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 40));
+
+        // 1. No misleading 0.0 MB/s before transfer starts.
+        expect(find.text('0.0 MB/s'), findsNothing);
+
+        // 2. Live sending phase DOES show active speed.
+        cubit.pushState(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            model: TransferModel(
+              phase: TransferPhase.sending,
+              status: 'Sending Data...',
+              fileName: 'Daphq-v3.1.0.apk',
+              progress: 0.5,
+              totalSize: 21.9,
+              transferred: 11.0,
+              speed: 57.9,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('57.9 MB/s'), findsOneWidget);
+
+        // 3. Finalizing ("Finishing up...") and Done ("Transfer Complete!") must NOT show 0.0 MB/s.
+        cubit.pushState(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            model: TransferModel(
+              phase: TransferPhase.finalizing,
+              status: 'Finishing up...',
+              fileName: 'Daphq-v3.1.0.apk',
+              progress: 1.0,
+              totalSize: 21.9,
+              transferred: 21.9,
+              avgSpeed: '57.90',
+              speed: 0.0,
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(find.text('0.0 MB/s'), findsNothing);
+        expect(find.text('Avg: 57.90 MB/s'), findsOneWidget);
+
+        cubit.pushState(
+          TransferState(
+            showProgressView: true,
+            isTransferring: false,
+            model: TransferModel(
+              phase: TransferPhase.done,
+              status: 'Transfer Complete!',
+              fileName: 'Daphq-v3.1.0.apk',
+              progress: 1.0,
+              totalSize: 21.9,
+              transferred: 21.9,
+              avgSpeed: '63.61',
+              totalTime: '0.3',
+              speed: 0.0,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('0.0 MB/s'), findsNothing);
+        expect(find.text('Avg: 63.61 MB/s | Time: 0.3s'), findsOneWidget);
+
+        // 4. Dismissing progress back to home must NEVER flash AppColors.danger / "Transfer Failed"
+        // while AnimatedSwitcher animates TransferProgressView out, even if model resets to idle "".
+        cubit.pushState(
+          TransferState(
+            showProgressView: false,
+            isTransferring: false,
+            isReceivingActive: false,
+            model: TransferModel(
+              status: '',
+              transferred: 0,
+              totalSize: 0,
+              progress: 0,
+              fileName: '',
+            ),
+          ),
+        );
+        for (final ms in [16, 80, 150]) {
+          await tester.pump(Duration(milliseconds: ms));
+          expect(find.text('Transfer Failed'), findsNothing);
+          final dangerTexts = tester
+              .widgetList<Text>(find.byType(Text))
+              .where((t) => t.style?.color == AppColors.danger)
+              .toList();
+          expect(dangerTexts, isEmpty);
+        }
+        await tester.pumpAndSettle();
+      },
+    );
   });
 }

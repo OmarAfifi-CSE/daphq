@@ -343,32 +343,33 @@ class SmartLinkEvaluator {
     required int streams,
     required String reason,
   }) {
-    // Group Owner selection rules avoiding Windows Defender Public inbound firewall drops
-    // and unlocking true Windows 5GHz Mobile Hotspot hardware speeds:
-    // - Android <-> Windows when Windows can host 5GHz AP: Windows hosts 5GHz Mobile Hotspot
-    //   and Windows ALWAYS dials outbound TCP to Android (zero inbound Windows firewall issues,
-    //   zero Bitdefender foreign-SSID prompts).
-    // - Android <-> Windows when Windows cannot host 5GHz AP (e.g. offline): Android hosts
-    //   5GHz P2P/SoftAP and Windows still dials outbound TCP to Android.
-    // - Android <-> Android / Windows <-> Windows: deterministic tie-breaker on capabilities & peerId.
+    // Group Owner selection rules prioritizing deterministic 5GHz speeds while
+    // avoiding Windows Defender Public inbound firewall drops:
+    // - Android <-> Windows when Windows can host 5GHz AP: Windows hosts 5GHz
+    //   Mobile Hotspot and ALWAYS initiates outbound TCP to Android (guaranteed
+    //   5GHz 80MHz throughput, zero inbound Windows firewall drops, zero
+    //   Bitdefender foreign-SSID alerts).
+    // - Android <-> Windows when Windows cannot host 5GHz AP (e.g. offline or
+    //   2.4-only NIC): Android hosts 5GHz SoftAP/P2P (or Direct fallback) and
+    //   Windows still initiates outbound TCP to Android.
+    // - Android <-> Android / Windows <-> Windows: prefer the 5GHz-capable peer,
+    //   breaking ties deterministically by peerId.
     final bool localHostsGo;
     if (localCaps.localPlatform == PeerPlatform.android &&
         peer.platform == PeerPlatform.windows) {
-      if (localCaps.canHostDirect5g) {
-        // Android 5 GHz Host (SoftAP/P2P) avoids the OS Wi-Fi picker popup
-        // AND bypasses Windows Ethernet-only regulatory limits.
-        localHostsGo = true;
-      } else if (peer.caps.direct5gHostCapable) {
+      if (peer.caps.direct5gHostCapable) {
         localHostsGo = false;
+      } else if (localCaps.canHostDirect5g) {
+        localHostsGo = true;
       } else {
         localHostsGo = true;
       }
     } else if (localCaps.localPlatform == PeerPlatform.windows &&
         peer.platform == PeerPlatform.android) {
-      if (peer.caps.direct5gHostCapable) {
-        localHostsGo = false;
-      } else if (localCaps.canHostDirect5g) {
+      if (localCaps.canHostDirect5g) {
         localHostsGo = true;
+      } else if (peer.caps.direct5gHostCapable) {
+        localHostsGo = false;
       } else if (peer.caps.directClientCapable) {
         localHostsGo = false;
       } else {

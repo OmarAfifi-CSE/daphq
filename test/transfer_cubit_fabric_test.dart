@@ -169,6 +169,7 @@ class _FakeSenderController extends SenderController {
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+    Duration flushTimeout = const Duration(seconds: 25),
   }) async {
     final idx = ++callCount;
     lastTargetIp = targetIp;
@@ -235,7 +236,13 @@ class _FakeReceiverController extends ReceiverController {
   final List<Map<String, dynamic>> reverseCalls = [];
   bool cancelActiveCalled = false;
   String? cancelActiveReason;
+  bool? fakeIsActiveTransferCancelled;
   Future<void> Function()? onWaitForPendingRejection;
+
+  @override
+  bool get isActiveTransferCancelled =>
+      fakeIsActiveTransferCancelled ?? super.isActiveTransferCancelled;
+  Future<void> Function()? onWaitForPendingFinalAck;
   List<String>? sharedEventOrderLog;
 
   @override
@@ -243,12 +250,12 @@ class _FakeReceiverController extends ReceiverController {
     required String saveDirectory,
     required String deviceName,
     required Function(TransferModel) onUpdate,
-    required Future<bool> Function(
+    Future<bool> Function(
       String senderIp,
       String senderDeviceName,
       int fileCount,
       double totalSizeMB,
-    )
+    )?
     onRequestAuth,
     required void Function() onDone,
     void Function()? onAuthDismissed,
@@ -328,6 +335,15 @@ class _FakeReceiverController extends ReceiverController {
       await onWaitForPendingRejection!();
     }
     sharedEventOrderLog?.add('waitForPendingRejection_end');
+  }
+
+  @override
+  Future<void> waitForPendingFinalAck() async {
+    sharedEventOrderLog?.add('waitForPendingFinalAck_start');
+    if (onWaitForPendingFinalAck != null) {
+      await onWaitForPendingFinalAck!();
+    }
+    sharedEventOrderLog?.add('waitForPendingFinalAck_end');
   }
 
   @override
@@ -1030,7 +1046,7 @@ void main() {
     expect(fakeSender.lastExpectedFingerprint, remoteFp);
   });
 
-  test('LAN-triggered Direct 5GHz sends Windows -> Android via Android Host with zero Bluetooth or picker', () async {
+  test('LAN-triggered Direct 5GHz sends Windows -> Android via Windows 5GHz Mobile Hotspot with zero Bluetooth', () async {
     final sampleFile = File('${tempDir.path}/lan_direct_win.txt');
     await sampleFile.writeAsString('win-to-android-5g');
 
@@ -1039,6 +1055,95 @@ void main() {
       hasWifi: true,
       hasBle: false,
       canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-WIN5G',
+      psk: 'Pass5G1234',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+
+    final controlCalls = <Map<String, dynamic>>[];
+    final cubit = buildCubit(
+      directControlSender: ({
+        required host,
+        required port,
+        required localIdentity,
+        required localDeviceName,
+        required localPort,
+        required action,
+        expectedPeerFingerprint,
+        onVerifyPeerFingerprint,
+        ssid,
+        psk,
+        hostIp,
+        reverseConnect = false,
+        frequencyMhz,
+        reverseToken,
+        connectTimeout = const Duration(seconds: 4),
+        responseTimeout = const Duration(seconds: 22),
+      }) async {
+        controlCalls.add({
+          'host': host,
+          'port': port,
+          'action': action,
+          'reverseConnect': reverseConnect,
+        });
+        if (action == 'joinHost') {
+          fakeBridge.hostClientsToReturn = const ['192.168.137.42'];
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(cubit.close);
+    await cubit.initializeFabric(deviceName: 'WinLaptop');
+    expect(fakeBridge.bleDiscoveryStarted, isFalse);
+
+    final androidLanPeer = UnifiedPeer(
+      peerId: 'aaaa1111bbbb2222',
+      name: 'Pixel 9 Pro',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.45',
+      certFingerprint: remoteFp,
+      caps: const PeerCapabilities(
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        tlsSupported: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    await cubit.sendToPeer(androidLanPeer, paths: [sampleFile.path]);
+
+    expect(controlCalls, hasLength(1));
+    expect(controlCalls.first['host'], '192.168.1.45');
+    expect(controlCalls.first['action'], 'joinHost');
+    expect(controlCalls.first['reverseConnect'], isFalse);
+    expect(fakeBridge.gattExchanges, isEmpty);
+    expect(fakeSender.lastTargetIp, '192.168.137.42');
+    expect(fakeSender.lastUseTls, isTrue);
+    expect(fakeSender.lastParallelStreams, 4);
+    expect(fakeSender.lastObservedDirectFrequency, 5200);
+    // Regression check: _activeDirectFrequencyMhz must be cleared in finally
+    // after the Direct transfer completes so subsequent Router LAN transfers
+    // never inherit stale Direct link state.
+    expect(fakeSender.lastDirectFrequencyProvider?.call(), isNull);
+    expect(cubit.state.model.routeLabel, 'Direct 5GHz Wi-Fi');
+    expect(fakeBridge.stopDirectCalled, isTrue);
+  });
+
+  test('LAN-triggered Direct 5GHz sends Windows -> Android via Android Host when Windows lacks 5GHz host', () async {
+    final sampleFile = File('${tempDir.path}/lan_direct_win_fallback.txt');
+    await sampleFile.writeAsString('win-no5g-to-android-5g');
+
+    final remoteFp = List.filled(64, '8').join();
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: false,
       localPlatform: PeerPlatform.windows,
     );
     fakeBridge.clientToReturn = const DirectClientConnection(
@@ -1085,7 +1190,6 @@ void main() {
     );
     addTearDown(cubit.close);
     await cubit.initializeFabric(deviceName: 'WinLaptop');
-    expect(fakeBridge.bleDiscoveryStarted, isFalse);
 
     final androidLanPeer = UnifiedPeer(
       peerId: 'aaaa1111bbbb2222',
@@ -1109,15 +1213,8 @@ void main() {
     expect(controlCalls.first['host'], '192.168.1.45');
     expect(controlCalls.first['action'], 'startHostAndWait');
     expect(controlCalls.first['reverseConnect'], isFalse);
-    expect(fakeBridge.gattExchanges, isEmpty);
     expect(fakeSender.lastTargetIp, '192.168.43.1');
-    expect(fakeSender.lastUseTls, isTrue);
-    expect(fakeSender.lastParallelStreams, 4);
     expect(fakeSender.lastObservedDirectFrequency, 5200);
-    // Regression check: _activeDirectFrequencyMhz must be cleared in finally
-    // after the Direct transfer completes so subsequent Router LAN transfers
-    // never inherit stale Direct link state.
-    expect(fakeSender.lastDirectFrequencyProvider?.call(), isNull);
     expect(cubit.state.model.routeLabel, 'Direct 5GHz Wi-Fi');
     expect(fakeBridge.stopDirectCalled, isTrue);
   });
@@ -1194,10 +1291,10 @@ void main() {
   });
 
   test(
-    'LAN-triggered Direct 5GHz prefers Android Host over Windows Host even when Windows canHostDirect5g is true',
+    'LAN-triggered Direct 5GHz prefers Windows 5GHz Mobile Hotspot over Android Host when Windows canHostDirect5g is true',
     () async {
-      final sampleFile = File('${tempDir.path}/android_host_preferred.txt');
-      await sampleFile.writeAsString('android-first-payload');
+      final sampleFile = File('${tempDir.path}/win_host_preferred.txt');
+      await sampleFile.writeAsString('win-5g-first-payload');
 
       final remoteFp = List.filled(64, '5').join();
       fakeBridge.capabilities = const LocalRadioCapabilities(
@@ -1208,11 +1305,10 @@ void main() {
         wifiEnabled: true,
         localPlatform: PeerPlatform.android,
       );
-      fakeBridge.hostToReturn = const DirectHostInfo(
-        ssid: 'AndroidSoftAP_5G',
-        psk: 'Pass556677',
-        hostIp: '192.168.43.1',
-        frequencyMhz: 0,
+      fakeBridge.clientToReturn = const DirectClientConnection(
+        localIp: '192.168.137.48',
+        gatewayIp: '192.168.137.1',
+        frequencyMhz: 5180,
       );
 
       final controlCalls = <Map<String, dynamic>>[];
@@ -1238,9 +1334,17 @@ void main() {
           controlCalls.add({
             'action': action,
             'reverseConnect': reverseConnect,
-            'frequencyMhz': frequencyMhz,
+            'localPort': localPort,
           });
-          return <String, dynamic>{'ok': true, 'fp': remoteFp};
+          return <String, dynamic>{
+            'ok': true,
+            'ssid': 'DIRECT-DQ-WIN5G',
+            'psk': 'WinPass5G123',
+            'hostIp': '192.168.137.1',
+            'port': 62004,
+            'frequencyMhz': 0,
+            'fp': remoteFp,
+          };
         },
       );
       addTearDown(cubit.close);
@@ -1264,13 +1368,15 @@ void main() {
 
       await cubit.sendToPeer(winPeerBoth5g, paths: [sampleFile.path]);
 
-      expect(fakeBridge.lastPrefer5Ghz, isTrue);
+      expect(fakeBridge.startDirectHostCalls, 0);
+      expect(fakeBridge.connectClientCalls, 1);
       expect(controlCalls.length, 1);
-      expect(controlCalls.first['action'], 'joinHost');
+      expect(controlCalls.first['action'], 'startHostAndWait');
       expect(controlCalls.first['reverseConnect'], isTrue);
-      expect(controlCalls.first['frequencyMhz'], 0);
+      expect(controlCalls.first['localPort'], 45678);
       expect(fakeSender.callCount, 1);
-      expect(cubit.state.model.routeLabel, 'Direct Wi-Fi');
+      expect(fakeSender.lastListenReverse, isTrue);
+      expect(cubit.state.model.routeLabel, 'Direct 5GHz Wi-Fi');
     },
   );
 
@@ -2232,10 +2338,10 @@ void main() {
     final sampleFile = File('${tempDir.path}/flip_5g.bin');
     await sampleFile.writeAsString('flip-to-peer-5g-host');
 
-    final winPeer = UnifiedPeer(
-      peerId: 'win-peer-5ghost-01',
-      name: 'Omar-PC',
-      platform: PeerPlatform.windows,
+    final androidPeer = UnifiedPeer(
+      peerId: 'android-peer-5ghost-01',
+      name: 'OnePlus CPH2647',
+      platform: PeerPlatform.android,
       lanIp: '192.168.1.90',
       port: 62004,
       caps: const PeerCapabilities(
@@ -2243,22 +2349,22 @@ void main() {
         direct5gHostCapable: true,
         directClientCapable: true,
         multiStreamSupported: true,
-        platform: PeerPlatform.windows,
+        platform: PeerPlatform.android,
       ),
       lastSeenLan: DateTime.now(),
     );
 
-    // Local Android reports 5GHz capable initially, then startDirectHost fails 5GHz check.
+    // Local Windows reports 5GHz capable initially, then startDirectHost fails 5GHz check.
     fakeBridge.capabilities = const LocalRadioCapabilities(
       hasWifi: true,
       hasBle: false,
       canHostDirect5g: true,
-      localPlatform: PeerPlatform.android,
+      localPlatform: PeerPlatform.windows,
     );
     fakeBridge.hostToReturn = null;
     fakeBridge.clientToReturn = const DirectClientConnection(
-      localIp: '192.168.137.189',
-      gatewayIp: '192.168.137.1',
+      localIp: '192.168.43.189',
+      gatewayIp: '192.168.43.1',
       frequencyMhz: 5200,
     );
 
@@ -2287,15 +2393,15 @@ void main() {
           'ok': true,
           'ssid': 'DIRECT-DQ-440FFD',
           'psk': 'secret5ghz',
-          'hostIp': '192.168.137.1',
+          'hostIp': '192.168.43.1',
           'port': 62004,
           'frequencyMhz': 5200,
         };
       },
     );
     addTearDown(cubit.close);
-    await cubit.initializeFabric(deviceName: 'OnePlus CPH2647');
-    await cubit.sendToPeer(winPeer, paths: [sampleFile.path]);
+    await cubit.initializeFabric(deviceName: 'Omar-PC');
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
 
     expect(fakeBridge.startDirectHostCalls, 1);
     expect(fakeBridge.lastAllow24GhzFallback, isFalse);
@@ -2304,7 +2410,7 @@ void main() {
     expect(cubit.state.model.phase, TransferPhase.done);
 
     // Subsequent transfer skips local startDirectHost immediately.
-    await cubit.sendToPeer(winPeer, paths: [sampleFile.path]);
+    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
     expect(fakeBridge.startDirectHostCalls, 1);
     expect(controlActions, equals(['startHostAndWait', 'startHostAndWait']));
   });
@@ -2719,40 +2825,48 @@ void main() {
     expect(failedFlashes, isEmpty);
   });
 
-  test('Windows to Android fallback from peer-host direct5gUnsupported flips cleanly to local host without error flash', () async {
+  test('Android to Windows fallback from peer-host direct5gUnsupported flips cleanly to local Android 5GHz host without BLE stall or error flash', () async {
     final sampleFile = File('${tempDir.path}/flip_local_host.txt');
     await sampleFile.writeAsString('local-host-flip');
 
     fakeBridge.capabilities = const LocalRadioCapabilities(
       hasWifi: true,
-      hasBle: false,
+      hasBle: true,
       canHostDirect5g: true,
-      localPlatform: PeerPlatform.windows,
+      localPlatform: PeerPlatform.android,
     );
     fakeBridge.hostToReturn = const DirectHostInfo(
-      ssid: 'DIRECT-DQ-WIN5G',
-      psk: 'win5gsecret',
-      hostIp: '192.168.137.1',
+      ssid: 'DIRECT-DQ-AND5G',
+      psk: 'and5gsecret',
+      hostIp: '192.168.49.1',
       frequencyMhz: 5200,
     );
 
-    final androidPeer = UnifiedPeer(
-      peerId: 'android-peer-no5g-flip',
-      name: 'Pixel 9 Pro',
-      platform: PeerPlatform.android,
-      lanIp: '192.168.1.73',
-      port: 62004,
+    // Bind a real loopback port so _probeLanHealthy succeeds when both LAN & BLE
+    // are present, exercising lanTriggeredDirectP2p -> LAN explicit refusal -> skip BLE retry.
+    final probeServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(probeServer.close);
+
+    final winPeer = UnifiedPeer(
+      peerId: 'win-peer-no5g-flip',
+      name: 'Omar-Laptop',
+      platform: PeerPlatform.windows,
+      lanIp: '127.0.0.1',
+      bleAddress: 'AA:BB:CC:DD:EE:73',
+      port: probeServer.port,
       caps: const PeerCapabilities(
         tlsSupported: true,
         direct5gHostCapable: true,
         directClientCapable: true,
         multiStreamSupported: true,
-        platform: PeerPlatform.android,
+        platform: PeerPlatform.windows,
       ),
       lastSeenLan: DateTime.now(),
+      lastSeenBle: DateTime.now(),
     );
 
     final actions = <String>[];
+    final reverseFlags = <bool>[];
     final cubit = buildCubit(
       directControlSender: ({
         required String host,
@@ -2773,33 +2887,62 @@ void main() {
         Duration responseTimeout = const Duration(seconds: 22),
       }) async {
         actions.add(action);
+        reverseFlags.add(reverseConnect);
         if (action == 'startHostAndWait') {
           return <String, dynamic>{
             'ok': false,
             'error': 'direct5gUnsupported',
           };
         }
-        if (action == 'joinHost') {
-          fakeBridge.hostClientsToReturn = const ['192.168.137.55'];
-        }
         return <String, dynamic>{'ok': true};
       },
     );
     addTearDown(cubit.close);
-    await cubit.initializeFabric(deviceName: 'Omar-Laptop');
+    await cubit.initializeFabric(deviceName: 'Pixel 9 Pro');
+
+    final reverseSetupFailed = Completer<Object>();
+    fakeSender.triggerReverseListeningOnCustomSend = true;
+    fakeSender.onFailReverseSetup = (err) {
+      if (!reverseSetupFailed.isCompleted) reverseSetupFailed.complete(err);
+    };
+    fakeSender.onSendWithUpdate = (idx, onUpdate) async {
+      if (idx == 1) {
+        final err = await reverseSetupFailed.future.timeout(
+          const Duration(seconds: 2),
+        );
+        onUpdate(
+          TransferModel(
+            status: err.toString(),
+            phase: TransferPhase.failed,
+          ),
+        );
+        throw TransferSendException(err.toString(), TransferPhase.failed);
+      }
+      onUpdate(
+        TransferModel(
+          status: 'Transfer Complete!',
+          progress: 1.0,
+          phase: TransferPhase.done,
+        ),
+      );
+    };
 
     final errors = <String>[];
+    final phases = <TransferPhase>[];
     final sub = cubit.stream.listen((s) {
       if (s.errorMessage != null) errors.add(s.errorMessage!);
+      phases.add(s.model.phase);
     });
     addTearDown(sub.cancel);
 
-    await cubit.sendToPeer(androidPeer, paths: [sampleFile.path]);
+    await cubit.sendToPeer(winPeer, paths: [sampleFile.path]);
 
     expect(actions, equals(['startHostAndWait', 'joinHost']));
+    expect(reverseFlags, equals([true, true]));
+    expect(fakeBridge.gattExchanges, isEmpty);
     expect(fakeBridge.startDirectHostCalls, 1);
-    expect(fakeSender.lastTargetIp, '192.168.137.55');
     expect(cubit.state.model.phase, TransferPhase.done);
+    expect(phases, isNot(contains(TransferPhase.failed)));
     expect(errors, isEmpty);
   });
 
@@ -2920,7 +3063,7 @@ void main() {
       certFingerprint: peerFp,
       caps: const PeerCapabilities(
         tlsSupported: true,
-        direct5gHostCapable: true,
+        direct5gHostCapable: false,
         directClientCapable: true,
         multiStreamSupported: true,
         platform: PeerPlatform.windows,
@@ -3865,5 +4008,255 @@ void main() {
 
     final ids = cubit.state.trustedDevices.map((d) => d.peerId).toSet();
     expect(ids, equals({'4ea9e07e18290002', '9999888877776666'}));
+  });
+
+  test('waits for pending final ACK before stopping hosted Direct session on TransferPhase.done', () async {
+    final eventLog = <String>[];
+    final finalAckGate = Completer<void>();
+    fakeBridge.sharedEventOrderLog = eventLog;
+    fakeReceiver.sharedEventOrderLog = eventLog;
+    fakeReceiver.onWaitForPendingFinalAck = () => finalAckGate.future;
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'OnePlus CPH2647');
+    await cubit.startReceiver();
+
+    final handler = fakeReceiver.capturedDirectControl!;
+    final controlResp = await handler(
+      const DirectControlRequest(
+        requestId: 'req-done-order-1',
+        senderIp: '192.168.1.50',
+        senderPeerId: 'win-sender-peer-1',
+        senderDeviceName: 'Omar-PC',
+        action: 'startHostAndWait',
+        isIdentityVerified: true,
+      ),
+    );
+    expect(controlResp['ok'], isTrue);
+
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving...',
+        fileName: 'app.apk',
+        totalSize: 21.9,
+        transferred: 10.0,
+        progress: 0.45,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Complete!',
+        fileName: 'app.apk',
+        totalSize: 21.9,
+        transferred: 21.9,
+        progress: 1.0,
+        avgSpeed: '63.61',
+        totalTime: '0.3',
+        phase: TransferPhase.done,
+      ),
+    );
+    fakeReceiver.capturedOnDone?.call();
+
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+
+    // UI transitions to TransferPhase.done immediately, while hosted Direct AP
+    // stays up until Sender receives "s":"d" and closes controlSocket.
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(cubit.state.isReceivingActive, isFalse);
+    expect(cubit.state.showProgressView, isTrue);
+    expect(fakeBridge.stopDirectCalled, isFalse);
+
+    finalAckGate.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+
+    expect(
+      eventLog,
+      containsAllInOrder([
+        'waitForPendingFinalAck_start',
+        'waitForPendingFinalAck_end',
+        'stopDirectSession',
+      ]),
+    );
+    expect(fakeBridge.stopDirectCalled, isTrue);
+  });
+
+  test('stale pending final ACK never tears down a newly started hosted Direct session', () async {
+    final firstAckGate = Completer<void>();
+    var ackCall = 0;
+    fakeReceiver.onWaitForPendingFinalAck = () {
+      ackCall++;
+      if (ackCall == 1) return firstAckGate.future;
+      return Future<void>.value();
+    };
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'OnePlus CPH2647');
+    await cubit.startReceiver();
+
+    final handler = fakeReceiver.capturedDirectControl!;
+    expect(
+      (await handler(
+        const DirectControlRequest(
+          requestId: 'req-epoch-1',
+          senderIp: '192.168.1.50',
+          senderPeerId: 'win-sender-peer-1',
+          senderDeviceName: 'Omar-PC',
+          action: 'startHostAndWait',
+          isIdentityVerified: true,
+        ),
+      ))['ok'],
+      isTrue,
+    );
+
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving...',
+        fileName: 'a.apk',
+        totalSize: 5.0,
+        transferred: 2.0,
+        progress: 0.4,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Complete!',
+        fileName: 'a.apk',
+        totalSize: 5.0,
+        transferred: 5.0,
+        progress: 1.0,
+        phase: TransferPhase.done,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(fakeBridge.stopDirectCalled, isFalse);
+
+    // Explicit teardown for session 1 and immediate start of session 2.
+    expect(
+      (await handler(
+        const DirectControlRequest(
+          requestId: 'req-teardown-1',
+          senderIp: '192.168.1.50',
+          senderPeerId: 'win-sender-peer-1',
+          senderDeviceName: 'Omar-PC',
+          action: 'teardown',
+          isIdentityVerified: true,
+        ),
+      ))['ok'],
+      isTrue,
+    );
+    fakeBridge.stopDirectCalled = false;
+
+    expect(
+      (await handler(
+        const DirectControlRequest(
+          requestId: 'req-epoch-2',
+          senderIp: '192.168.1.50',
+          senderPeerId: 'win-sender-peer-1',
+          senderDeviceName: 'Omar-PC',
+          action: 'startHostAndWait',
+          isIdentityVerified: true,
+        ),
+      ))['ok'],
+      isTrue,
+    );
+
+    // Old ACK waiter resolving late must NOT stop session 2!
+    firstAckGate.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(fakeBridge.stopDirectCalled, isFalse);
+  });
+
+  test('cancelReceiving drops late finalizing frames while receiver is cancelled', () async {
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'PhoneRx');
+    await cubit.startReceiver();
+
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving files...',
+        fileName: 'First-term',
+        totalSize: 2560.0,
+        transferred: 1380.0,
+        progress: 0.54,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(cubit.state.isReceivingActive, isTrue);
+
+    fakeReceiver.fakeIsActiveTransferCancelled = true;
+    cubit.cancelReceiving();
+    expect(cubit.state.isReceivingActive, isFalse);
+    expect(cubit.state.model.phase, TransferPhase.cancelled);
+
+    // A stale "Finishing up..." frame arriving after cancelReceiving() must be
+    // dropped and must NOT flip isReceivingActive back to true.
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Finishing up...',
+        fileName: 'First-term',
+        totalSize: 2560.0,
+        transferred: 1380.0,
+        progress: 1.0,
+        phase: TransferPhase.finalizing,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(cubit.state.isReceivingActive, isFalse);
+    expect(cubit.state.model.phase, TransferPhase.cancelled);
+    expect(cubit.state.model.status, isNot(contains('Finishing up')));
+  });
+
+  test('startHostAndWait honors explicit senderCanHost5g even when sender is absent from PeerRegistry', () async {
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.android,
+    );
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'OnePlus');
+    await cubit.startReceiver();
+
+    final handler = fakeReceiver.capturedDirectControl!;
+    // Note: 'unknown-win-peer' is NOT registered in PeerRegistry yet.
+    final resp = await handler(
+      const DirectControlRequest(
+        requestId: 'req-5g-hint-1',
+        senderIp: '192.168.1.50',
+        senderPeerId: 'unknown-win-peer',
+        senderDeviceName: 'Omar-PC',
+        action: 'startHostAndWait',
+        senderCanHost5g: true,
+        isIdentityVerified: true,
+      ),
+    );
+    expect(resp['ok'], isTrue);
+    expect(fakeBridge.lastPrefer5Ghz, isTrue);
+    expect(fakeBridge.lastAllow24GhzFallback, isFalse);
   });
 }

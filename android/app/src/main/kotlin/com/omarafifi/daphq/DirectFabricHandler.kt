@@ -645,6 +645,12 @@ class DirectFabricHandler(
             } else {
                 null
             }
+            val senderCanHost5g: Boolean? =
+                if (json.has("senderCanHost5g") && !json.isNull("senderCanHost5g")) {
+                    json.optBoolean("senderCanHost5g")
+                } else {
+                    null
+                }
             emitEvent(
                 mapOf(
                     "type" to "gattLinkRequest",
@@ -662,6 +668,7 @@ class DirectFabricHandler(
                     "reverseToken" to optNullableString("reverseToken"),
                     "error" to optNullableString("error"),
                     "targetRequestId" to optNullableString("targetRequestId"),
+                    "senderCanHost5g" to senderCanHost5g,
                     "sourceBleAddress" to sourceBleAddress,
                 ),
             )
@@ -1389,17 +1396,29 @@ class DirectFabricHandler(
                         psk = softCfg?.passphrase
                         if (Build.VERSION.SDK_INT >= 36) {
                             val chans = softCfg?.channels
-                            val idx5 = chans?.indexOfKey(android.net.wifi.SoftApConfiguration.BAND_5GHZ) ?: -1
-                            val idx2 = chans?.indexOfKey(android.net.wifi.SoftApConfiguration.BAND_2GHZ) ?: -1
-                            if (band5Only && (chans == null || chans.size() == 0 || idx5 < 0)) {
+                            var has5 = false
+                            var freq5 = 0
+                            var freq2 = 0
+                            if (chans != null && chans.size() > 0) {
+                                for (i in 0 until chans.size()) {
+                                    val band = chans.keyAt(i)
+                                    val chNum = chans.valueAt(i)
+                                    if ((band and android.net.wifi.SoftApConfiguration.BAND_5GHZ) != 0) {
+                                        has5 = true
+                                        val resolved = resolveChannelFrequencyMhz(2, chNum)
+                                        if (resolved > 0 && freq5 == 0) freq5 = resolved
+                                    }
+                                    if ((band and android.net.wifi.SoftApConfiguration.BAND_2GHZ) != 0) {
+                                        val resolved = resolveChannelFrequencyMhz(1, chNum)
+                                        if (resolved > 0 && freq2 == 0) freq2 = resolved
+                                    }
+                                }
+                            }
+                            if (band5Only && (!has5 || (freq5 == 0 && freq2 > 0))) {
                                 failStageOnce()
                                 return
                             }
-                            if (idx5 >= 0 && chans != null) {
-                                lohsFreqMhz = resolveChannelFrequencyMhz(2, chans.valueAt(idx5))
-                            } else if (idx2 >= 0 && chans != null) {
-                                lohsFreqMhz = resolveChannelFrequencyMhz(1, chans.valueAt(idx2))
-                            }
+                            lohsFreqMhz = if (freq5 > 0) freq5 else freq2
                         }
                     } else {
                         @Suppress("DEPRECATION")

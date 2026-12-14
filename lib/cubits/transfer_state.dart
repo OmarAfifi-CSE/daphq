@@ -4,6 +4,7 @@ import '../fabric/peer_models.dart';
 import '../fabric/smart_link_evaluator.dart';
 import '../security/trusted_devices_service.dart';
 import '../core/app_constants.dart';
+import '../core/file_utils.dart';
 
 class AuthRequest {
   final String senderIp;
@@ -30,13 +31,7 @@ class AuthRequest {
     this.hasSameNameTrustedPeer = false,
   });
 
-  String get formattedSize {
-    if (totalSizeMB >= 1024) {
-      return "${(totalSizeMB / 1024).toStringAsFixed(2)} GB";
-    } else {
-      return "${totalSizeMB.toStringAsFixed(1)} MB";
-    }
-  }
+  String get formattedSize => FileUtils.formatSizeMB(totalSizeMB);
 }
 
 class TransferState {
@@ -62,7 +57,6 @@ class TransferState {
 
   // UI Feedback properties
   final String? errorMessage;
-  final String? warningMessage;
   final bool showStorageSettingsDialog;
   final bool showNotificationWarningDialog;
   final bool showBatteryOptimizationSnackBar;
@@ -92,7 +86,6 @@ class TransferState {
     this.localRadioCapabilities,
     this.deviceName = 'Unknown Device',
     this.errorMessage,
-    this.warningMessage,
     this.showStorageSettingsDialog = false,
     this.showNotificationWarningDialog = false,
     this.showBatteryOptimizationSnackBar = false,
@@ -123,7 +116,6 @@ class TransferState {
     LocalRadioCapabilities? localRadioCapabilities,
     String? deviceName,
     String? errorMessage,
-    String? warningMessage,
     bool? showStorageSettingsDialog,
     bool? showNotificationWarningDialog,
     bool? showBatteryOptimizationSnackBar,
@@ -162,9 +154,6 @@ class TransferState {
           localRadioCapabilities ?? this.localRadioCapabilities,
       deviceName: deviceName ?? this.deviceName,
       errorMessage: clearFeedback ? null : (errorMessage ?? this.errorMessage),
-      warningMessage: clearFeedback
-          ? null
-          : (warningMessage ?? this.warningMessage),
       showStorageSettingsDialog: clearFeedback
           ? false
           : (showStorageSettingsDialog ?? this.showStorageSettingsDialog),

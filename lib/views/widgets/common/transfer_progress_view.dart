@@ -3,6 +3,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../cubits/transfer_cubit.dart';
 import '../../../cubits/transfer_state.dart';
 import '../../../core/app_colors.dart';
+import '../../../core/file_utils.dart';
 import '../../../core/responsive_utils.dart';
 import '../../../models/transfer_model.dart';
 import 'animated_press_button.dart';
@@ -51,25 +52,22 @@ class _TransferProgressViewState extends State<TransferProgressView> {
       case TransferPhase.receiving:
       case TransferPhase.sending:
       case TransferPhase.finalizing:
-        return (
-          isDone: false,
-          isFailed: !(state.isTransferring || state.isReceivingActive),
-        );
+        return (isDone: false, isFailed: false);
       case TransferPhase.idle:
         final status = model.status.toLowerCase();
         final bool isDone =
             status.contains("complete") || status.contains("success");
         final bool isFailed =
-            (!(state.isTransferring || state.isReceivingActive) && !isDone) ||
-            status.contains("error") ||
-            status.contains("failed") ||
-            status.contains("cancelled") ||
-            status.contains("rejected") ||
-            status.contains("stopped") ||
-            status.contains("timeout") ||
-            status.contains("refused") ||
-            status.contains("not found") ||
-            status.contains("unreachable");
+            !isDone &&
+            (status.contains("error") ||
+                status.contains("failed") ||
+                status.contains("cancelled") ||
+                status.contains("rejected") ||
+                status.contains("stopped") ||
+                status.contains("timeout") ||
+                status.contains("refused") ||
+                status.contains("not found") ||
+                status.contains("unreachable"));
         return (isDone: isDone, isFailed: isFailed);
     }
   }
@@ -233,9 +231,7 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                                   !model.status.contains(' to accept')));
                       final String displayStatus = showDirectSetupStatus
                           ? state.directLinkStatus!
-                          : (model.status.isEmpty
-                                ? "Ready & Waiting"
-                                : model.status);
+                          : model.status;
                       return Container(
                         width: headerWidth,
                         alignment: Alignment.center,
@@ -316,7 +312,9 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                     SizedBox(height: 10.0.rh(isDesktop, desktopScale: scale)),
                   ],
 
-                  // 2. Speed Display — or File Count during analyze phase
+                  // 2. Speed Display — or File Count during analyze phase.
+                  // Show live throughput only while transferring payload bytes so
+                  // preparing / finalizing / completed / failed screens never show 0.0 MB/s.
                   if (model.analyzeCount != null)
                     TweenAnimationBuilder<double>(
                       tween: Tween<double>(begin: 0, end: 1),
@@ -348,7 +346,12 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                         );
                       },
                     )
-                  else
+                  else if (model.phase == TransferPhase.sending ||
+                      model.phase == TransferPhase.receiving ||
+                      (model.phase == TransferPhase.idle &&
+                          !isDone &&
+                          !isFailed &&
+                          model.speed > 0))
                     _SpeedDisplay(speed: model.speed, isDesktop: isDesktop),
 
                   // 3. Avg Speed & Time Info / Estimated Time
@@ -489,7 +492,7 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                             fit: BoxFit.scaleDown,
                             alignment: Alignment.centerRight,
                             child: Text(
-                              "${_formatSize(model.transferred)}${model.totalSize > 0 ? " / ${_formatSize(model.totalSize)}" : ""}",
+                              "${FileUtils.formatSizeMB(model.transferred)}${model.totalSize > 0 ? " / ${FileUtils.formatSizeMB(model.totalSize)}" : ""}",
                               maxLines: 1,
                               style: TextStyle(
                                 color: AppColors.textMuted,
@@ -597,265 +600,14 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                     // Action Buttons
                     SizedBox(height: 18.0.rh(isDesktop, desktopScale: scale)),
                     (isDone || isFailed)
-                        ? (isDesktop
-                              ? Row(
-                                  children: [
-                                    if (state.isLastTransferIncoming &&
-                                        isDone) ...[
-                                      Expanded(
-                                        child: AnimatedPressButton(
-                                          isDesktop: isDesktop,
-                                          onPressed: () => context
-                                              .read<TransferCubit>()
-                                              .openReceivedFolder(),
-                                          gradientColors: const [
-                                            AppColors.primary,
-                                            AppColors.primaryLight,
-                                          ],
-                                          child: _buildButtonLabel(
-                                            icon: Icons.folder_open_rounded,
-                                            iconColor: Colors.white,
-                                            label: "Open Folder",
-                                            labelStyle: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 13.0.rx(
-                                                isDesktop,
-                                                desktopScale: scale,
-                                              ),
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                            iconSize: 18.0.rx(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                            spacing: 6.rw(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        width: 10.rw(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                      ),
-                                    ],
-                                    if (isFailed &&
-                                        !state.isLastTransferIncoming &&
-                                        state.canRetryLastSend) ...[
-                                      Expanded(
-                                        child: AnimatedPressButton(
-                                          isDesktop: isDesktop,
-                                          onPressed: () => context
-                                              .read<TransferCubit>()
-                                              .retryLastSend(),
-                                          gradientColors: const [
-                                            AppColors.primary,
-                                            AppColors.primaryLight,
-                                          ],
-                                          child: _buildButtonLabel(
-                                            icon: Icons.refresh_rounded,
-                                            iconColor: Colors.white,
-                                            label: "Retry",
-                                            labelStyle: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 13.0.rx(
-                                                isDesktop,
-                                                desktopScale: scale,
-                                              ),
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                            iconSize: 18.0.rx(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                            spacing: 6.rw(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        width: 10.rw(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                      ),
-                                    ],
-                                    Expanded(
-                                      child: AnimatedPressButton(
-                                        isDesktop: isDesktop,
-                                        onPressed: () => context
-                                            .read<TransferCubit>()
-                                            .dismissProgress(),
-                                        gradientColors: isDone
-                                            ? const [
-                                                AppColors.success,
-                                                AppColors.successLight,
-                                              ]
-                                            : [
-                                                Colors.white.withAlpha(15),
-                                                Colors.white.withAlpha(8),
-                                              ],
-                                        child: _buildButtonLabel(
-                                          icon:
-                                              Icons.check_circle_outline_rounded,
-                                          iconColor: isDone
-                                              ? Colors.black87
-                                              : AppColors.textSecondary,
-                                          label: isDone ? "Done" : "Dismiss",
-                                          labelStyle: TextStyle(
-                                            color: isDone
-                                                ? Colors.black87
-                                                : AppColors.textPrimary,
-                                            fontSize: 13.0.rx(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                          iconSize: 18.0.rx(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                          spacing: 6.rw(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                )
-                              : Column(
-                                  children: [
-                                    if (state.isLastTransferIncoming &&
-                                        isDone) ...[
-                                      AnimatedPressButton(
-                                        isDesktop: isDesktop,
-                                        onPressed: () => context
-                                            .read<TransferCubit>()
-                                            .openReceivedFolder(),
-                                        gradientColors: const [
-                                          AppColors.primary,
-                                          AppColors.primaryLight,
-                                        ],
-                                        child: _buildButtonLabel(
-                                          icon: Icons.folder_open_rounded,
-                                          iconColor: Colors.white,
-                                          label: "Open Folder",
-                                          labelStyle: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 13.0.rx(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                          iconSize: 18.0.rx(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                          spacing: 6.rw(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        height: 10.rh(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                      ),
-                                    ],
-                                    if (isFailed &&
-                                        !state.isLastTransferIncoming &&
-                                        state.canRetryLastSend) ...[
-                                      AnimatedPressButton(
-                                        isDesktop: isDesktop,
-                                        onPressed: () => context
-                                            .read<TransferCubit>()
-                                            .retryLastSend(),
-                                        gradientColors: const [
-                                          AppColors.primary,
-                                          AppColors.primaryLight,
-                                        ],
-                                        child: _buildButtonLabel(
-                                          icon: Icons.refresh_rounded,
-                                          iconColor: Colors.white,
-                                          label: "Retry",
-                                          labelStyle: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 13.0.rx(
-                                              isDesktop,
-                                              desktopScale: scale,
-                                            ),
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                          iconSize: 18.0.rx(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                          spacing: 6.rw(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        height: 10.rh(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                      ),
-                                    ],
-                                    AnimatedPressButton(
-                                      isDesktop: isDesktop,
-                                      onPressed: () => context
-                                          .read<TransferCubit>()
-                                          .dismissProgress(),
-                                      gradientColors: isDone
-                                          ? const [
-                                              AppColors.success,
-                                              AppColors.successLight,
-                                            ]
-                                          : [
-                                              Colors.white.withAlpha(15),
-                                              Colors.white.withAlpha(8),
-                                            ],
-                                      child: _buildButtonLabel(
-                                        icon:
-                                            Icons.check_circle_outline_rounded,
-                                        iconColor: isDone
-                                            ? Colors.black87
-                                            : AppColors.textSecondary,
-                                        label: isDone ? "Done" : "Dismiss",
-                                        labelStyle: TextStyle(
-                                          color: isDone
-                                              ? Colors.black87
-                                              : AppColors.textPrimary,
-                                          fontSize: 13.0.rx(
-                                            isDesktop,
-                                            desktopScale: scale,
-                                          ),
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                        iconSize: 18.0.rx(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                        spacing: 6.rw(
-                                          isDesktop,
-                                          desktopScale: scale,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ))
+                        ? _buildTerminalActionButtons(
+                            context,
+                            state: state,
+                            isDesktop: isDesktop,
+                            scale: scale,
+                            isDone: isDone,
+                            isFailed: isFailed,
+                          )
                         : ((state.isTransferring || state.isReceivingActive)
                               ? AnimatedPressButton(
                                   isDesktop: isDesktop,
@@ -909,6 +661,95 @@ class _TransferProgressViewState extends State<TransferProgressView> {
     );
   }
 
+  Widget _buildTerminalActionButtons(
+    BuildContext context, {
+    required TransferState state,
+    required bool isDesktop,
+    required double scale,
+    required bool isDone,
+    required bool isFailed,
+  }) {
+    final double fontSize = 13.0.rx(isDesktop, desktopScale: scale);
+    final double iconSize = 18.0.rx(isDesktop, desktopScale: scale);
+    final double spacing = 6.rw(isDesktop, desktopScale: scale);
+    final buttons = <Widget>[
+      if (state.isLastTransferIncoming && isDone)
+        AnimatedPressButton(
+          isDesktop: isDesktop,
+          onPressed: () => context.read<TransferCubit>().openReceivedFolder(),
+          gradientColors: const [AppColors.primary, AppColors.primaryLight],
+          child: _buildButtonLabel(
+            icon: Icons.folder_open_rounded,
+            iconColor: Colors.white,
+            label: "Open Folder",
+            labelStyle: TextStyle(
+              color: Colors.white,
+              fontSize: fontSize,
+              fontWeight: FontWeight.bold,
+            ),
+            iconSize: iconSize,
+            spacing: spacing,
+          ),
+        ),
+      if (isFailed && !state.isLastTransferIncoming && state.canRetryLastSend)
+        AnimatedPressButton(
+          isDesktop: isDesktop,
+          onPressed: () => context.read<TransferCubit>().retryLastSend(),
+          gradientColors: const [AppColors.primary, AppColors.primaryLight],
+          child: _buildButtonLabel(
+            icon: Icons.refresh_rounded,
+            iconColor: Colors.white,
+            label: "Retry",
+            labelStyle: TextStyle(
+              color: Colors.white,
+              fontSize: fontSize,
+              fontWeight: FontWeight.bold,
+            ),
+            iconSize: iconSize,
+            spacing: spacing,
+          ),
+        ),
+      AnimatedPressButton(
+        isDesktop: isDesktop,
+        onPressed: () => context.read<TransferCubit>().dismissProgress(),
+        gradientColors: isDone
+            ? const [AppColors.success, AppColors.successLight]
+            : [Colors.white.withAlpha(15), Colors.white.withAlpha(8)],
+        child: _buildButtonLabel(
+          icon: Icons.check_circle_outline_rounded,
+          iconColor: isDone ? Colors.black87 : AppColors.textSecondary,
+          label: isDone ? "Done" : "Dismiss",
+          labelStyle: TextStyle(
+            color: isDone ? Colors.black87 : AppColors.textPrimary,
+            fontSize: fontSize,
+            fontWeight: FontWeight.bold,
+          ),
+          iconSize: iconSize,
+          spacing: spacing,
+        ),
+      ),
+    ];
+
+    if (isDesktop) {
+      return Row(
+        children: [
+          for (int i = 0; i < buttons.length; i++) ...[
+            if (i > 0) SizedBox(width: 10.rw(isDesktop, desktopScale: scale)),
+            Expanded(child: buttons[i]),
+          ],
+        ],
+      );
+    }
+    return Column(
+      children: [
+        for (int i = 0; i < buttons.length; i++) ...[
+          if (i > 0) SizedBox(height: 10.rh(isDesktop, desktopScale: scale)),
+          buttons[i],
+        ],
+      ],
+    );
+  }
+
   String _formatCount(int count) {
     if (count >= 1000000) return "${(count / 1000000).toStringAsFixed(1)}M";
     if (count >= 1000) return "${(count / 1000).toStringAsFixed(1)}K";
@@ -919,13 +760,6 @@ class _TransferProgressViewState extends State<TransferProgressView> {
     if (isDone) return AppColors.success;
     if (isFailed) return AppColors.danger;
     return AppColors.primary;
-  }
-
-  String _formatSize(double mb) {
-    if (mb >= 1024) {
-      return "${(mb / 1024).toStringAsFixed(2)} GB";
-    }
-    return "${mb.toStringAsFixed(1)} MB";
   }
 
   String _formatCompletedTime(String? totalTimeStr) {

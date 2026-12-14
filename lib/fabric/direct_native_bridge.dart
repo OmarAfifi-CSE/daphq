@@ -46,6 +46,7 @@ class DirectGattLinkRequestEvent extends DirectFabricEvent {
   final String? reverseToken;
   final String? error;
   final String? targetRequestId;
+  final bool? senderCanHost5g;
 
   const DirectGattLinkRequestEvent({
     required this.requestId,
@@ -63,25 +64,7 @@ class DirectGattLinkRequestEvent extends DirectFabricEvent {
     this.reverseToken,
     this.error,
     this.targetRequestId,
-  });
-}
-
-@immutable
-class DirectP2pStateEvent extends DirectFabricEvent {
-  final String state; // 'hostReady' | 'connected' | 'disconnected' | 'failed'
-  final String? ssid;
-  final String? psk;
-  final String? localIp;
-  final String? gatewayIp;
-  final String? error;
-
-  const DirectP2pStateEvent({
-    required this.state,
-    this.ssid,
-    this.psk,
-    this.localIp,
-    this.gatewayIp,
-    this.error,
+    this.senderCanHost5g,
   });
 }
 
@@ -244,16 +227,7 @@ class DirectNativeBridge {
           reverseToken: map['reverseToken'] as String?,
           error: map['error'] as String?,
           targetRequestId: map['targetRequestId'] as String?,
-        );
-
-      case 'p2pState':
-        return DirectP2pStateEvent(
-          state: map['state'] as String? ?? 'disconnected',
-          ssid: map['ssid'] as String?,
-          psk: map['psk'] as String?,
-          localIp: map['localIp'] as String?,
-          gatewayIp: map['gatewayIp'] as String?,
-          error: map['error'] as String?,
+          senderCanHost5g: map['senderCanHost5g'] as bool?,
         );
 
       case 'radioState':
