@@ -2813,5 +2813,931 @@ void main() {
         await stopped.future.timeout(const Duration(seconds: 5));
       }
     });
+
+    test('receiver waits for final ACK in background without blocking TransferPhase.done when sender reads DONE late', () async {
+      final rxIdentity = await DeviceIdentityService(
+        directoryProvider: () async =>
+            Directory('${tempRoot.path}/rx_late_ack')..createSync(),
+      ).loadOrCreate();
+
+      final receiver = ReceiverController();
+      final listening = Completer<int>();
+      final stopped = Completer<void>();
+      final rxDoneUi = Completer<void>();
+
+      unawaited(
+        receiver.startReceiver(
+          saveDirectory: recvDir.path,
+          deviceName: 'LateAckRx',
+          port: 0,
+          tlsContext: rxIdentity.createServerContext(),
+          localIdentity: rxIdentity,
+          directFrequencyProvider: () => 5200,
+          isPrivateDirectLinkProvider: () => true,
+          onListening: (p) {
+            if (!listening.isCompleted) listening.complete(p);
+          },
+          onUpdate: (model) {
+            if (model.phase == TransferPhase.done && !rxDoneUi.isCompleted) {
+              rxDoneUi.complete();
+            }
+          },
+          onRequestAuth: (_, _, _, _) async => true,
+          onRequestAuthV2: (_) async => true,
+          onDone: () {
+            if (!stopped.isCompleted) stopped.complete();
+          },
+        ),
+      );
+
+      final port = await listening.future.timeout(const Duration(seconds: 5));
+      try {
+        final ctrl = await connectTransferSocket(
+          host: '127.0.0.1',
+          port: port,
+          useTls: true,
+          timeout: const Duration(seconds: 5),
+          expectedPeerFingerprint: rxIdentity.certFingerprint,
+        );
+        final ctrlReader = BufferedSocketReader(ctrl);
+        addTearDown(() async {
+          await ctrlReader.cancel();
+          ctrl.destroy();
+        });
+
+        final sessionId = generateTransferSessionId();
+        final payload = Uint8List.fromList(List<int>.generate(16, (i) => i + 1));
+        ctrl.write(
+          '${jsonEncode({
+            'v': 2,
+            'sessionId': sessionId,
+            'streams': 2,
+            'dataAuth': true,
+            'fileName': 'late_ack.bin',
+            'fileSize': payload.length,
+            'senderDeviceName': 'DirectTx',
+            'isFolder': false,
+            'files': [
+              {'path': 'late_ack.bin', 'size': payload.length},
+            ],
+          })}\n',
+        );
+        await ctrl.flush();
+
+        final readyRes = await ctrlReader.readJsonHeader(
+          maxHeaderBytes: 64 * 1024,
+          timeout: const Duration(seconds: 5),
+        );
+        final dataPort = readyRes!.header['dataPort'] as int;
+        final dataToken = readyRes.header['dataToken'] as String;
+
+        for (int idx = 0; idx < 2; idx++) {
+          final worker = await Socket.connect('127.0.0.1', dataPort);
+          worker.write(
+            '${jsonEncode({
+              'v': 2,
+              'role': 'data',
+              'sessionId': sessionId,
+              'workerIndex': idx,
+              'dataToken': dataToken,
+            })}\n',
+          );
+          if (idx == 0) {
+            final frame = Uint8List(daphqFrameHeaderSize + payload.length);
+            writeV2FrameHeaderTo(
+              frame,
+              fileIndex: 0,
+              fileOffset: 0,
+              payloadLength: payload.length,
+            );
+            frame.setRange(daphqFrameHeaderSize, frame.length, payload);
+            worker.add(frame);
+          }
+          final eofFrame = Uint8List(daphqFrameHeaderSize);
+          writeV2FrameHeaderTo(
+            eofFrame,
+            fileIndex: daphqEofFileIndex,
+            fileOffset: 0,
+            payloadLength: 0,
+          );
+          worker.add(eofFrame);
+          await worker.flush();
+          await worker.close();
+          worker.destroy();
+        }
+
+        // Receiver UI marks TransferPhase.done promptly without blocking on sender close.
+        await rxDoneUi.future.timeout(const Duration(seconds: 2));
+
+        // Simulate slow Wi-Fi Direct ACK / late close (> old 200ms cutoff):
+        // while sender still holds controlSocket open, waitForPendingFinalAck()
+        // must stay pending so Direct Wi-Fi AP stays alive until sender finishes.
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        expect(receiver.hasPendingFinalAck, isTrue);
+
+        // Sender finally reads "s":"d" cleanly and closes controlSocket.
+        final doneHeader = await ctrlReader.readJsonHeader(
+          maxHeaderBytes: 64 * 1024,
+          timeout: const Duration(seconds: 3),
+        );
+        expect(doneHeader, isNotNull);
+        expect(doneHeader!.header['s'], 'd');
+        await ctrlReader.cancel();
+        await ctrl.close();
+        ctrl.destroy();
+
+        await receiver.waitForPendingFinalAck().timeout(
+          const Duration(seconds: 2),
+        );
+        expect(receiver.hasPendingFinalAck, isFalse);
+
+        final saved = File(p.join(recvDir.path, 'late_ack.bin'));
+        expect(saved.existsSync(), isTrue);
+        expect(await saved.readAsBytes(), equals(payload));
+      } finally {
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+      }
+    });
+
+    test(
+      'mid-transfer cancelActiveTransfer on 1000-file v2 batch never emits finalizing, cleans touched partials fast, and is double-cancel safe',
+      () async {
+        final recvDir = Directory.systemTemp.createTempSync('daphq_cancel_1000_v2_');
+        addTearDown(() {
+          if (recvDir.existsSync()) recvDir.deleteSync(recursive: true);
+        });
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        final receivingStarted = Completer<void>();
+        final cancelledDone = Completer<void>();
+        final observedPhases = <TransferPhase>[];
+        final observedStatuses = <String>[];
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'PhoneRx',
+            port: 0,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            freeBytesProvider: () async => 10 * 1024 * 1024 * 1024,
+            onUpdate: (model) {
+              observedPhases.add(model.phase);
+              observedStatuses.add(model.status);
+              if (model.phase == TransferPhase.receiving &&
+                  !receivingStarted.isCompleted) {
+                receivingStarted.complete();
+              }
+              if (model.phase == TransferPhase.cancelled &&
+                  !cancelledDone.isCompleted) {
+                cancelledDone.complete();
+              }
+            },
+            onRequestAuth: (_, _, _, _) async => true,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        final workers = <Socket>[];
+        Socket? ctrl;
+        BufferedSocketReader? ctrlReader;
+        try {
+          ctrl = await Socket.connect('127.0.0.1', port);
+          ctrlReader = BufferedSocketReader(ctrl);
+          const sessionId = 'cancel-1000-v2-session';
+          const fileCount = 1000;
+          const fileSize = 64 * 1024;
+          final files = List<Map<String, dynamic>>.generate(
+            fileCount,
+            (i) => <String, dynamic>{
+              'path': 'First-term/file_${i.toString().padLeft(4, '0')}.bin',
+              'size': fileSize,
+            },
+          );
+          ctrl.write(
+            '${jsonEncode({
+              'v': 2,
+              'sessionId': sessionId,
+              'streams': 2,
+              'senderName': 'WinTx',
+              'originalName': 'First-term',
+              'totalSize': fileCount * fileSize,
+              'files': files,
+            })}\n',
+          );
+          await ctrl.flush();
+
+          final readyRes = await ctrlReader.readJsonHeader(
+            maxHeaderBytes: 64 * 1024,
+            timeout: const Duration(seconds: 5),
+          );
+          expect(readyRes, isNotNull);
+          final dataPort = (readyRes!.header['dataPort'] as num?)?.toInt() ?? port;
+          final dataToken = readyRes.header['dataToken'] as String?;
+
+          final halfPayload = Uint8List.fromList(
+            List<int>.generate(32 * 1024, (i) => i & 0xFF),
+          );
+          for (int idx = 0; idx < 2; idx++) {
+            final worker = await Socket.connect('127.0.0.1', dataPort);
+            workers.add(worker);
+            worker.write(
+              '${jsonEncode({
+                'v': 2,
+                'role': 'data',
+                'sessionId': sessionId,
+                'workerIndex': idx,
+                'dataToken': ?dataToken,
+              })}\n',
+            );
+            final frame = Uint8List(daphqFrameHeaderSize + halfPayload.length);
+            writeV2FrameHeaderTo(
+              frame,
+              fileIndex: idx,
+              fileOffset: 0,
+              payloadLength: halfPayload.length,
+            );
+            frame.setRange(daphqFrameHeaderSize, frame.length, halfPayload);
+            worker.add(frame);
+            await worker.flush();
+          }
+
+          // Wait until both workers have written partial chunks into receiver.
+          await receivingStarted.future.timeout(const Duration(seconds: 5));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+
+          final sw = Stopwatch()..start();
+          receiver.cancelActiveTransfer();
+          // Simulate rapid second tap on Cancel Receiving button.
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+          receiver.cancelActiveTransfer();
+
+          await cancelledDone.future.timeout(const Duration(seconds: 3));
+          sw.stop();
+
+          // Must never jump to "Finishing up..." (TransferPhase.finalizing) or done.
+          expect(observedPhases, isNot(contains(TransferPhase.finalizing)));
+          expect(observedPhases, isNot(contains(TransferPhase.done)));
+          expect(
+            observedStatuses.where((s) => s.contains('Finishing up')),
+            isEmpty,
+          );
+          expect(observedPhases.last, TransferPhase.cancelled);
+          expect(sw.elapsedMilliseconds, lessThan(1500));
+
+          // Wait briefly for cleanup and confirm zero leftover partial or final files.
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          final remainingFiles = recvDir
+              .listSync(recursive: true)
+              .whereType<File>()
+              .toList();
+          expect(remainingFiles, isEmpty);
+        } finally {
+          for (final w in workers) {
+            try {
+              w.destroy();
+            } catch (_) {}
+          }
+          try {
+            await ctrlReader?.cancel();
+          } catch (_) {}
+          try {
+            ctrl?.destroy();
+          } catch (_) {}
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
+
+    test(
+      'SenderController aborts cleanly via flushTimeout when v2 peer stalls without closing sockets',
+      () async {
+        final srcDir = Directory.systemTemp.createTempSync('daphq_stall_tx_');
+        addTearDown(() {
+          if (srcDir.existsSync()) srcDir.deleteSync(recursive: true);
+        });
+        // 24 MB exceeds loopback TCP buffers + 8 MB socketFlushThresholdBytes.
+        final srcFile = File(p.join(srcDir.path, 'stalled.bin'));
+        final chunk = Uint8List(1024 * 1024);
+        final raf = srcFile.openSync(mode: FileMode.write);
+        for (int i = 0; i < 24; i++) {
+          raf.writeFromSync(chunk);
+        }
+        raf.closeSync();
+
+        final ctrlServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final dataServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final openSockets = <Socket>[];
+        final pausedSubs = <StreamSubscription<Uint8List>>[];
+        addTearDown(() async {
+          for (final sub in pausedSubs) {
+            try {
+              await sub.cancel();
+            } catch (_) {}
+          }
+          for (final s in openSockets) {
+            try {
+              s.destroy();
+            } catch (_) {}
+          }
+          await ctrlServer.close();
+          await dataServer.close();
+        });
+
+        dataServer.listen((sock) {
+          openSockets.add(sock);
+          // Pause immediately so TCP receive window fills to zero without FIN/RST.
+          final sub = sock.listen((_) {});
+          sub.pause();
+          pausedSubs.add(sub);
+        });
+
+        ctrlServer.listen((ctrl) async {
+          openSockets.add(ctrl);
+          final reader = BufferedSocketReader(ctrl);
+          final header = await reader.readJsonHeader(
+            maxHeaderBytes: 64 * 1024,
+            timeout: const Duration(seconds: 5),
+          );
+          if (header == null) return;
+          ctrl.write(
+            '${jsonEncode({
+              's': 'r',
+              'v': 2,
+              'streams': 2,
+              'dataPort': dataServer.port,
+            })}\n',
+          );
+          await ctrl.flush();
+          // Intentionally keep control socket open and silent (simulates frozen peer).
+        });
+
+        final sender = SenderController();
+        final updates = <TransferModel>[];
+        final sw = Stopwatch()..start();
+        await expectLater(
+          sender
+              .sendData(
+                paths: [srcFile.path],
+                targetIp: '127.0.0.1',
+                port: ctrlServer.port,
+                targetDeviceName: 'FrozenPhone',
+                senderDeviceName: 'WinPC',
+                useTls: false,
+                parallelStreams: 2,
+                flushTimeout: const Duration(milliseconds: 350),
+                onUpdate: updates.add,
+              )
+              .timeout(const Duration(seconds: 5)),
+          throwsA(
+            isA<TransferSendException>()
+                .having((e) => e.phase, 'phase', TransferPhase.failed)
+                .having(
+                  (e) => e.message.toLowerCase(),
+                  'message',
+                  contains('connection lost'),
+                ),
+          ),
+        );
+        sw.stop();
+        expect(sw.elapsedMilliseconds, lessThan(4000));
+        expect(updates.last.phase, TransferPhase.failed);
+      },
+    );
+
+    test(
+      'SenderController.cancel wakes up a blocked v2 socket flush immediately',
+      () async {
+        final srcDir = Directory.systemTemp.createTempSync('daphq_cancel_tx_');
+        addTearDown(() {
+          if (srcDir.existsSync()) srcDir.deleteSync(recursive: true);
+        });
+        final srcFile = File(p.join(srcDir.path, 'cancel_stalled.bin'));
+        final chunk = Uint8List(1024 * 1024);
+        final raf = srcFile.openSync(mode: FileMode.write);
+        for (int i = 0; i < 24; i++) {
+          raf.writeFromSync(chunk);
+        }
+        raf.closeSync();
+
+        final ctrlServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final dataServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final openSockets = <Socket>[];
+        final pausedSubs = <StreamSubscription<Uint8List>>[];
+        final workersConnected = Completer<void>();
+        int connectedCount = 0;
+        addTearDown(() async {
+          for (final sub in pausedSubs) {
+            try {
+              await sub.cancel();
+            } catch (_) {}
+          }
+          for (final s in openSockets) {
+            try {
+              s.destroy();
+            } catch (_) {}
+          }
+          await ctrlServer.close();
+          await dataServer.close();
+        });
+
+        dataServer.listen((sock) {
+          openSockets.add(sock);
+          final sub = sock.listen((_) {});
+          sub.pause();
+          pausedSubs.add(sub);
+          connectedCount++;
+          if (connectedCount >= 2 && !workersConnected.isCompleted) {
+            workersConnected.complete();
+          }
+        });
+
+        ctrlServer.listen((ctrl) async {
+          openSockets.add(ctrl);
+          final reader = BufferedSocketReader(ctrl);
+          final header = await reader.readJsonHeader(
+            maxHeaderBytes: 64 * 1024,
+            timeout: const Duration(seconds: 5),
+          );
+          if (header == null) return;
+          ctrl.write(
+            '${jsonEncode({
+              's': 'r',
+              'v': 2,
+              'streams': 2,
+              'dataPort': dataServer.port,
+            })}\n',
+          );
+          await ctrl.flush();
+        });
+
+        final sender = SenderController();
+        final sendFuture = sender.sendData(
+          paths: [srcFile.path],
+          targetIp: '127.0.0.1',
+          port: ctrlServer.port,
+          targetDeviceName: 'FrozenPhone',
+          senderDeviceName: 'WinPC',
+          useTls: false,
+          parallelStreams: 2,
+          flushTimeout: const Duration(seconds: 30),
+          onUpdate: (_) {},
+        );
+
+        await workersConnected.future.timeout(const Duration(seconds: 5));
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+
+        final sw = Stopwatch()..start();
+        sender.cancel();
+        await expectLater(
+          sendFuture.timeout(const Duration(seconds: 3)),
+          throwsA(
+            isA<TransferSendException>().having(
+              (e) => e.phase,
+              'phase',
+              TransferPhase.cancelled,
+            ),
+          ),
+        );
+        sw.stop();
+        expect(sw.elapsedMilliseconds, lessThan(2000));
+      },
+    );
+
+    test(
+      'E2E 4-stream Direct-link folder stress: 250 mixed files + empty dirs + 0-byte files + consecutive transfer',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_stress_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final txIdDir = Directory(p.join(root.path, 'tx_id'))..createSync();
+        final rxIdDir = Directory(p.join(root.path, 'rx_id'))..createSync();
+        final srcFolder = Directory(p.join(root.path, 'src', 'First-term'))
+          ..createSync(recursive: true);
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+
+        final txId = await DeviceIdentityService(
+          directoryProvider: () async => txIdDir,
+        ).loadOrCreate();
+        final rxId = await DeviceIdentityService(
+          directoryProvider: () async => rxIdDir,
+        ).loadOrCreate();
+
+        // Populate a realistic mixed dev/study folder (250 files + nested empty dirs + 0-byte files).
+        final expectedFiles = <String, List<int>>{};
+        // 3 larger binary files (4 MB each = 12 MB total) to saturate 4 streams.
+        for (int b = 0; b < 3; b++) {
+          final rel = 'First-term/lectures/ATmega48A_part_$b.pdf';
+          final data = Uint8List.fromList(
+            List<int>.generate(4 * 1024 * 1024, (i) => (i + b * 31) & 0xFF),
+          );
+          final f = File(p.join(root.path, 'src', rel))
+            ..parent.createSync(recursive: true)
+            ..writeAsBytesSync(data);
+          expect(f.existsSync(), isTrue);
+          expectedFiles[rel] = data;
+        }
+        // 240 small files (index.mjs.map, source files, etc.)
+        for (int i = 0; i < 240; i++) {
+          final rel = 'First-term/bundle/sub_${i % 10}/chunk_$i.mjs.map';
+          final data = Uint8List.fromList(
+            List<int>.generate(4096 + (i * 17) % 8192, (k) => (k + i) & 0xFF),
+          );
+          File(p.join(root.path, 'src', rel))
+            ..parent.createSync(recursive: true)
+            ..writeAsBytesSync(data);
+          expectedFiles[rel] = data;
+        }
+        // 7 zero-byte files
+        for (int z = 0; z < 7; z++) {
+          final rel = 'First-term/markers/empty_$z.keep';
+          File(p.join(root.path, 'src', rel))
+            ..parent.createSync(recursive: true)
+            ..writeAsBytesSync(const <int>[]);
+          expectedFiles[rel] = const <int>[];
+        }
+        // 2 nested empty directories
+        Directory(p.join(srcFolder.path, 'empty_notes', 'week1'))
+            .createSync(recursive: true);
+        Directory(p.join(srcFolder.path, 'empty_lab'))
+            .createSync(recursive: true);
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        var rxDoneCount = 0;
+        Completer<void> rxDoneSignal = Completer<void>();
+        final rxPhases = <TransferPhase>[];
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'PhoneRx',
+            port: 0,
+            tlsContext: rxId.createServerContext(),
+            localIdentity: rxId,
+            directFrequencyProvider: () => 5180,
+            isPrivateDirectLinkProvider: () => true,
+            freeBytesProvider: () async => 20 * 1024 * 1024 * 1024,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            onUpdate: (model) {
+              rxPhases.add(model.phase);
+              if (model.phase == TransferPhase.done) {
+                rxDoneCount++;
+                if (!rxDoneSignal.isCompleted) rxDoneSignal.complete();
+              }
+            },
+            onRequestAuthV2: (req) async => req.isIdentityVerified,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          int? reportedFreq;
+          final txPhases = <TransferPhase>[];
+          final sender = SenderController();
+          await sender.sendData(
+            paths: [srcFolder.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'PhoneRx',
+            senderDeviceName: 'WinTx',
+            useTls: true,
+            expectedPeerFingerprint: rxId.certFingerprint,
+            localIdentity: txId,
+            parallelStreams: 4,
+            isPrivateDirectLinkProvider: () => true,
+            onPeerReportedFrequency: (f) => reportedFreq = f,
+            onUpdate: (m) => txPhases.add(m.phase),
+          );
+          await rxDoneSignal.future.timeout(const Duration(seconds: 10));
+          await receiver.waitForPendingFinalAck().timeout(
+            const Duration(seconds: 5),
+          );
+
+          expect(reportedFreq, 5180);
+          expect(txPhases.last, TransferPhase.done);
+          expect(rxDoneCount, 1);
+          expect(rxPhases, isNot(contains(TransferPhase.failed)));
+
+          // Verify every single file byte-for-byte & both empty directories & zero partials.
+          for (final entry in expectedFiles.entries) {
+            final receivedFile = File(p.join(recvDir.path, entry.key));
+            expect(
+              receivedFile.existsSync(),
+              isTrue,
+              reason: 'Missing received file ${entry.key}',
+            );
+            expect(receivedFile.readAsBytesSync(), equals(entry.value));
+          }
+          expect(
+            Directory(p.join(recvDir.path, 'First-term', 'empty_notes', 'week1'))
+                .existsSync(),
+            isTrue,
+          );
+          expect(
+            Directory(p.join(recvDir.path, 'First-term', 'empty_lab'))
+                .existsSync(),
+            isTrue,
+          );
+          final leftoverPartials = recvDir
+              .listSync(recursive: true)
+              .where((e) => e.path.endsWith('.daphq-partial'))
+              .toList();
+          expect(leftoverPartials, isEmpty);
+
+          // 2nd consecutive transfer on the same running receiver must succeed cleanly.
+          rxDoneSignal = Completer<void>();
+          final secondFile = File(p.join(root.path, 'src', 'followup.apk'))
+            ..writeAsBytesSync(
+              Uint8List.fromList(List<int>.generate(256 * 1024, (i) => i & 0xFF)),
+            );
+          await sender.sendData(
+            paths: [secondFile.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'PhoneRx',
+            senderDeviceName: 'WinTx',
+            useTls: true,
+            expectedPeerFingerprint: rxId.certFingerprint,
+            localIdentity: txId,
+            parallelStreams: 4,
+            isPrivateDirectLinkProvider: () => true,
+            onUpdate: (_) {},
+          );
+          await rxDoneSignal.future.timeout(const Duration(seconds: 5));
+          expect(rxDoneCount, 2);
+          expect(
+            File(p.join(recvDir.path, 'followup.apk')).readAsBytesSync(),
+            equals(secondFile.readAsBytesSync()),
+          );
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
+
+    test(
+      'E2E live 4-stream mid-transfer double-cancel stops both sides cleanly with zero finalizing flash and allows immediate retry',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_cancel_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final txIdDir = Directory(p.join(root.path, 'tx_id'))..createSync();
+        final rxIdDir = Directory(p.join(root.path, 'rx_id'))..createSync();
+        final srcFolder = Directory(p.join(root.path, 'src', 'BigFolder'))
+          ..createSync(recursive: true);
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+
+        final txId = await DeviceIdentityService(
+          directoryProvider: () async => txIdDir,
+        ).loadOrCreate();
+        final rxId = await DeviceIdentityService(
+          directoryProvider: () async => rxIdDir,
+        ).loadOrCreate();
+
+        // 200 files (~60 MB) so all 4 workers are actively mid-flight when cancel fires.
+        final block = Uint8List.fromList(
+          List<int>.generate(300 * 1024, (i) => (i * 7) & 0xFF),
+        );
+        for (int i = 0; i < 200; i++) {
+          File(p.join(srcFolder.path, 'item_${i.toString().padLeft(3, '0')}.bin'))
+              .writeAsBytesSync(block);
+        }
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        final firstTransferPhases = <TransferPhase>[];
+        final cancelDone = Completer<void>();
+        final retryDone = Completer<void>();
+        bool triggeredCancel = false;
+        bool inRetryPhase = false;
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'PhoneRx',
+            port: 0,
+            tlsContext: rxId.createServerContext(),
+            localIdentity: rxId,
+            directFrequencyProvider: () => 5200,
+            isPrivateDirectLinkProvider: () => true,
+            freeBytesProvider: () async => 20 * 1024 * 1024 * 1024,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            onUpdate: (model) {
+              if (!inRetryPhase) {
+                firstTransferPhases.add(model.phase);
+                if (!triggeredCancel &&
+                    model.phase == TransferPhase.receiving) {
+                  triggeredCancel = true;
+                  unawaited(
+                    Future<void>.delayed(const Duration(milliseconds: 40), () {
+                      receiver.cancelActiveTransfer();
+                      // Double tap Cancel immediately.
+                      receiver.cancelActiveTransfer();
+                    }),
+                  );
+                }
+                if (model.phase == TransferPhase.cancelled &&
+                    !cancelDone.isCompleted) {
+                  cancelDone.complete();
+                }
+              } else if (model.phase == TransferPhase.done &&
+                  !retryDone.isCompleted) {
+                retryDone.complete();
+              }
+            },
+            onRequestAuthV2: (req) async => req.isIdentityVerified,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          final sender = SenderController();
+          final sw = Stopwatch()..start();
+          await expectLater(
+            sender
+                .sendData(
+                  paths: [srcFolder.path],
+                  targetIp: '127.0.0.1',
+                  port: port,
+                  targetDeviceName: 'PhoneRx',
+                  senderDeviceName: 'WinTx',
+                  useTls: true,
+                  expectedPeerFingerprint: rxId.certFingerprint,
+                  localIdentity: txId,
+                  parallelStreams: 4,
+                  isPrivateDirectLinkProvider: () => true,
+                  onUpdate: (_) {},
+                )
+                .timeout(const Duration(seconds: 8)),
+            throwsA(
+              isA<TransferSendException>().having(
+                (e) => e.phase,
+                'phase',
+                TransferPhase.cancelled,
+              ),
+            ),
+          );
+          await cancelDone.future.timeout(const Duration(seconds: 3));
+          sw.stop();
+
+          expect(triggeredCancel, isTrue);
+          expect(sw.elapsedMilliseconds, lessThan(6000));
+          expect(firstTransferPhases, isNot(contains(TransferPhase.finalizing)));
+          expect(firstTransferPhases, isNot(contains(TransferPhase.done)));
+          expect(firstTransferPhases.last, TransferPhase.cancelled);
+
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          final partials = recvDir
+              .listSync(recursive: true)
+              .where((e) => e.path.endsWith('.daphq-partial'))
+              .toList();
+          expect(partials, isEmpty);
+
+          // Immediate retry after cancel must succeed completely on the same receiver.
+          inRetryPhase = true;
+          final retryFile = File(p.join(root.path, 'src', 'after_cancel.bin'))
+            ..writeAsBytesSync(
+              Uint8List.fromList(List<int>.generate(128 * 1024, (i) => i & 0xFF)),
+            );
+          await sender.sendData(
+            paths: [retryFile.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'PhoneRx',
+            senderDeviceName: 'WinTx',
+            useTls: true,
+            expectedPeerFingerprint: rxId.certFingerprint,
+            localIdentity: txId,
+            parallelStreams: 4,
+            isPrivateDirectLinkProvider: () => true,
+            onUpdate: (_) {},
+          );
+          await retryDone.future.timeout(const Duration(seconds: 5));
+          expect(
+            File(p.join(recvDir.path, 'after_cancel.bin')).readAsBytesSync(),
+            equals(retryFile.readAsBytesSync()),
+          );
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+      },
+    );
+
+    test(
+      'E2E Reverse-Connect 4-stream (Android Sender -> Windows 5GHz Host Receiver) verifies ECDSA proof, fast data port, and frequency propagation',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_rev5g_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final androidIdDir = Directory(p.join(root.path, 'and_id'))..createSync();
+        final winIdDir = Directory(p.join(root.path, 'win_id'))..createSync();
+        final srcDir = Directory(p.join(root.path, 'src', 'Photos'))
+          ..createSync(recursive: true);
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+
+        final androidId = await DeviceIdentityService(
+          directoryProvider: () async => androidIdDir,
+        ).loadOrCreate();
+        final winId = await DeviceIdentityService(
+          directoryProvider: () async => winIdDir,
+        ).loadOrCreate();
+
+        final payloadA = Uint8List.fromList(
+          List<int>.generate(3 * 1024 * 1024, (i) => (i * 11) & 0xFF),
+        );
+        final payloadB = Uint8List.fromList(
+          List<int>.generate(2 * 1024 * 1024, (i) => (i * 19) & 0xFF),
+        );
+        File(p.join(srcDir.path, 'IMG_001.jpg')).writeAsBytesSync(payloadA);
+        File(p.join(srcDir.path, 'IMG_002.jpg')).writeAsBytesSync(payloadB);
+
+        const revToken = 'rev-5g-secret-token-123456';
+        final listening = Completer<int>();
+        int? androidObservedFreq;
+        int? winObservedFreq;
+
+        final sender = SenderController();
+        final sendFuture = sender.sendData(
+          paths: [srcDir.path],
+          targetIp: '127.0.0.1',
+          port: 0,
+          targetDeviceName: 'Omar-PC',
+          senderDeviceName: 'OnePlus',
+          useTls: true,
+          localIdentity: androidId,
+          expectedPeerFingerprint: winId.certFingerprint,
+          parallelStreams: 4,
+          listenForReverseReceiver: true,
+          reverseAuthToken: revToken,
+          directFrequencyProvider: () => 5220,
+          isPrivateDirectLinkProvider: () => true,
+          onPeerReportedFrequency: (f) => androidObservedFreq = f,
+          onReverseListening: (boundPort) {
+            if (!listening.isCompleted) listening.complete(boundPort);
+          },
+          onUpdate: (_) {},
+        );
+
+        final reversePort =
+            await listening.future.timeout(const Duration(seconds: 5));
+        final receiver = ReceiverController();
+        await receiver.acceptReverseTransfer(
+          senderIp: '127.0.0.1',
+          port: reversePort,
+          saveDirectory: recvDir.path,
+          deviceName: 'Omar-PC',
+          useTls: true,
+          expectedSenderFingerprint: androidId.certFingerprint,
+          reverseAuthToken: revToken,
+          localIdentity: winId,
+          directFrequencyMhz: 5220,
+          isPrivateDirectLink: true,
+          onPeerReportedFrequency: (f) => winObservedFreq = f,
+          freeBytesProvider: () async => 20 * 1024 * 1024 * 1024,
+          onUpdate: (_) {},
+          onRequestAuthV2: (req) async => req.isIdentityVerified,
+        );
+
+        await sendFuture.timeout(const Duration(seconds: 15));
+        await receiver.waitForPendingFinalAck().timeout(
+          const Duration(seconds: 5),
+        );
+
+        expect(androidObservedFreq ?? winObservedFreq, 5220);
+        expect(
+          File(p.join(recvDir.path, 'Photos', 'IMG_001.jpg')).readAsBytesSync(),
+          equals(payloadA),
+        );
+        expect(
+          File(p.join(recvDir.path, 'Photos', 'IMG_002.jpg')).readAsBytesSync(),
+          equals(payloadB),
+        );
+      },
+    );
   });
 }

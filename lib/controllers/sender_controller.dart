@@ -31,6 +31,7 @@ class TransferSendException implements Exception {
 class SenderController {
   Socket? _activeSocket;
   Set<Socket> _activeWorkerSockets = <Socket>{};
+  Set<void Function()> _activeAbortListeners = <void Function()>{};
   ServerSocket? _reversePlainServer;
   SecureServerSocket? _reverseSecureServer;
   ServerSocket? _reverseFastDataServer;
@@ -69,10 +70,12 @@ class SenderController {
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+    Duration flushTimeout = const Duration(seconds: 25),
   }) async {
     // Supersede any lingering prior transfer waiters so an immediately retried
     // send wakes up an unwinding prior session cleanly without leaking timers.
     final int myTransferSeq = ++_activeTransferSeq;
+    _fireActiveAbortListeners();
     if (_activeReadyCompleter != null && !_activeReadyCompleter!.isCompleted) {
       _activeReadyCompleter!.completeError('Transfer Cancelled');
     }
@@ -106,6 +109,7 @@ class SenderController {
     SecureServerSocket? localReverseSecureServer;
     ServerSocket? localReverseFastDataServer;
     final Set<Socket> localWorkerSockets = <Socket>{};
+    final Set<void Function()> localAbortListeners = <void Function()>{};
     final ListQueue<Completer<Socket>> localReverseDataWaiters =
         ListQueue<Completer<Socket>>();
     final List<Socket> localReverseUnclaimedData = <Socket>[];
@@ -330,6 +334,69 @@ class SenderController {
       _reverseDataWaiters = localReverseDataWaiters;
       _reverseUnclaimedData = localReverseUnclaimedData;
       _activeWorkerSockets = localWorkerSockets;
+      _activeAbortListeners = localAbortListeners;
+
+      void fireLocalAbortListeners() {
+        for (final cb in localAbortListeners.toList()) {
+          cb();
+        }
+        localAbortListeners.clear();
+      }
+
+      Future<void> flushWithTimeout(
+        Socket socket, {
+        required bool Function() isAborted,
+      }) async {
+        if (isAborted()) {
+          throw _cancelReason ?? 'Transfer Cancelled';
+        }
+        final done = Completer<void>();
+        bool timedOut = false;
+
+        void onAbort() {
+          if (!done.isCompleted) {
+            done.complete();
+          }
+        }
+
+        localAbortListeners.add(onAbort);
+        final timer = Timer(flushTimeout, () {
+          timedOut = true;
+          if (!done.isCompleted) {
+            done.complete();
+          }
+        });
+
+        socket.flush().then<void>(
+          (_) {
+            if (!done.isCompleted) {
+              done.complete();
+            }
+          },
+          onError: (Object err, StackTrace st) {
+            if (!done.isCompleted) {
+              done.completeError(err, st);
+            }
+          },
+        );
+
+        try {
+          await done.future;
+        } finally {
+          timer.cancel();
+          localAbortListeners.remove(onAbort);
+        }
+
+        if (isAborted()) {
+          throw _cancelReason ?? 'Transfer Cancelled';
+        }
+        if (timedOut) {
+          try {
+            socket.destroy();
+          } catch (_) {}
+          throw TimeoutException('Connection lost while sending data.');
+        }
+      }
 
       String? observedPeerFp = initialExpectedFp;
       String? expectedReversePeerIp;
@@ -574,7 +641,7 @@ class SenderController {
 
       try {
         controlSocket.write(header);
-        await controlSocket.flush();
+        await flushWithTimeout(controlSocket, isAborted: isTransferAborted);
         sentMetadataHeader = true;
       } on SocketException {
         throw "Connection lost before sending data. Please check network/Hotspot.";
@@ -736,17 +803,13 @@ class SenderController {
                 'Missing reverse receiver ECDSA identity proof',
               );
             }
-            final String msg = DeviceIdentityService.buildAuthProofMessage(
-              sessionId: sessionId,
+            final bool proofOk = DeviceIdentityService.verifySignedPeerProof(
+              sessionOrRequestId: sessionId,
               senderPeerId: readyPeerId,
-              senderFingerprint: readyReceiverFp,
-              serverFingerprint: localIdentity.certFingerprint,
-            );
-            final bool proofOk = DeviceIdentityService.verifyAuthProof(
+              senderFp: readyReceiverFp,
               senderCertPem: readyCertPem,
-              expectedFingerprint: readyReceiverFp,
-              message: msg,
-              signatureB64: readyProof,
+              senderProof: readyProof,
+              serverFpForProof: localIdentity.certFingerprint,
             );
             if (!proofOk) {
               throw const HandshakeException(
@@ -826,49 +889,16 @@ class SenderController {
               SmartLinkEvaluator.isPrivateDirectLinkIp(targetIp);
           final bool useFastDataPort =
               allowFastDataPort && readyDataPort != null && readyDataPort > 0;
-          Socket sock;
-          if (useFastDataPort) {
-            try {
-              sock = await connectTransferSocket(
-                host: targetIp,
-                port: readyDataPort,
-                useTls: false,
-                timeout: const Duration(
-                  seconds: AppConstants.connectionTimeoutSeconds,
-                ),
-              );
-            } on SocketException {
-              sock = await connectTransferSocket(
-                host: targetIp,
-                port: port,
-                useTls: useTls,
-                timeout: const Duration(
-                  seconds: AppConstants.connectionTimeoutSeconds,
-                ),
-                expectedPeerFingerprint: observedPeerFp,
-              );
-            } on TimeoutException {
-              sock = await connectTransferSocket(
-                host: targetIp,
-                port: port,
-                useTls: useTls,
-                timeout: const Duration(
-                  seconds: AppConstants.connectionTimeoutSeconds,
-                ),
-                expectedPeerFingerprint: observedPeerFp,
-              );
-            }
-          } else {
-            sock = await connectTransferSocket(
-              host: targetIp,
-              port: port,
-              useTls: useTls,
-              timeout: const Duration(
-                seconds: AppConstants.connectionTimeoutSeconds,
-              ),
-              expectedPeerFingerprint: observedPeerFp,
-            );
-          }
+          final Socket sock = await connectFastDataWithTlsFallback(
+            host: targetIp,
+            primaryPort: port,
+            useTls: useTls,
+            timeout: const Duration(
+              seconds: AppConstants.connectionTimeoutSeconds,
+            ),
+            expectedPeerFingerprint: observedPeerFp,
+            fastDataPort: useFastDataPort ? readyDataPort : null,
+          );
           sock.write(
             '${jsonEncode({
               "v": 2,
@@ -879,7 +909,7 @@ class SenderController {
                 "dataToken": readyDataToken,
             })}\n',
           );
-          await sock.flush();
+          await flushWithTimeout(sock, isAborted: isTransferAborted);
           return sock;
         }
 
@@ -893,6 +923,7 @@ class SenderController {
         void abortWorkersImmediately(Object error) {
           sessionAborted = true;
           firstWorkerError ??= error;
+          fireLocalAbortListeners();
           for (final waiter in localReverseDataWaiters.toList()) {
             if (!waiter.isCompleted) {
               waiter.completeError(error);
@@ -987,7 +1018,10 @@ class SenderController {
 
                 if (buffered >= AppConstants.socketFlushThresholdBytes) {
                   buffered = 0;
-                  pendingFlush = workerSocket.flush().catchError((Object err) {
+                  pendingFlush = flushWithTimeout(
+                    workerSocket,
+                    isAborted: isWorkerAborted,
+                  ).catchError((Object err) {
                     flushError ??= err;
                   });
                 }
@@ -995,7 +1029,10 @@ class SenderController {
 
               await awaitPendingFlush();
               if (buffered > 0 && !isWorkerAborted()) {
-                await workerSocket.flush();
+                await flushWithTimeout(
+                  workerSocket,
+                  isAborted: isWorkerAborted,
+                );
               }
 
               if (isWorkerAborted()) {
@@ -1003,7 +1040,10 @@ class SenderController {
               }
 
               workerSocket.add(buildV2EofFrame());
-              await workerSocket.flush();
+              await flushWithTimeout(
+                workerSocket,
+                isAborted: isWorkerAborted,
+              );
             } catch (e) {
               abortWorkersImmediately(e);
             } finally {
@@ -1026,6 +1066,20 @@ class SenderController {
           }),
         );
         if (firstWorkerError != null) {
+          // If a data worker saw a TCP reset/abort just milliseconds before the
+          // TLS control channel delivered REJECTED (CANCELLED), give control a
+          // brief grace window so the sender reports a clean peer cancellation
+          // instead of a false "Wi-Fi connection was interrupted" failure.
+          if (!_isCancelled &&
+              !_wasRejectedByReceiver &&
+              firstWorkerError is SocketException &&
+              !doneCompleter.isCompleted) {
+            try {
+              await doneCompleter.future.timeout(
+                const Duration(milliseconds: 150),
+              );
+            } catch (_) {}
+          }
           throw firstWorkerError!;
         }
       } else {
@@ -1053,7 +1107,10 @@ class SenderController {
               bytesBuffered += bytes.length;
 
               if (bytesBuffered >= AppConstants.socketFlushThresholdBytes) {
-                await controlSocket.flush();
+                await flushWithTimeout(
+                  controlSocket,
+                  isAborted: isTransferAborted,
+                );
                 bytesBuffered = 0;
               }
               reportBytesSent(bytes.length, p.basename(f["path"] as String));
@@ -1077,7 +1134,10 @@ class SenderController {
                 controlSocket.add(chunk);
                 bytesBuffered += chunk.length;
                 if (bytesBuffered >= AppConstants.socketFlushThresholdBytes) {
-                  await controlSocket.flush();
+                  await flushWithTimeout(
+                    controlSocket,
+                    isAborted: isTransferAborted,
+                  );
                   bytesBuffered = 0;
                 }
               } catch (e) {
@@ -1097,7 +1157,10 @@ class SenderController {
             }
           }
         }
-        await controlSocket.flush();
+        await flushWithTimeout(
+          controlSocket,
+          isAborted: isTransferAborted,
+        );
       }
 
       stopwatch.stop();
@@ -1201,12 +1264,13 @@ class SenderController {
       } else if (e is SocketException) {
         terminalStatus = _mapSocketError(e);
         terminalPhase =
-            _isCancelled || (sentMetadataHeader && _isSocketPeerReset(e))
+            _isCancelled || (sentMetadataHeader && isSocketPeerReset(e))
             ? TransferPhase.cancelled
             : TransferPhase.failed;
       } else if (e is TimeoutException) {
-        terminalStatus =
-            "Couldn't reach ${_currentTargetDeviceName ?? 'the other device'}. Make sure both devices are connected to the same Wi-Fi or Hotspot.";
+        terminalStatus = sentMetadataHeader
+            ? "Connection lost with ${_currentTargetDeviceName ?? 'the other device'} during transfer."
+            : "Couldn't reach ${_currentTargetDeviceName ?? 'the other device'}. Make sure both devices are connected to the same Wi-Fi or Hotspot.";
         terminalPhase = TransferPhase.failed;
       } else {
         final raw = e.toString();
@@ -1227,6 +1291,14 @@ class SenderController {
       throw TransferSendException(terminalStatus, terminalPhase);
     } finally {
       final bool isCurrentSession = myTransferSeq == _activeTransferSeq;
+      for (final cb in localAbortListeners.toList()) {
+        cb();
+      }
+      localAbortListeners.clear();
+      if (isCurrentSession &&
+          identical(_activeAbortListeners, localAbortListeners)) {
+        _activeAbortListeners = <void Function()>{};
+      }
       if (localReadyCompleter != null && !localReadyCompleter.isCompleted) {
         localReadyCompleter.completeError('Transfer Cancelled');
       }
@@ -1371,6 +1443,7 @@ class SenderController {
       } catch (_) {}
       return;
     }
+    _fireActiveAbortListeners();
     if (_reverseControlCompleter != null &&
         !_reverseControlCompleter!.isCompleted) {
       _reverseControlCompleter!.completeError(error);
@@ -1429,6 +1502,7 @@ class SenderController {
         onDataWorkerConnected,
   }) async {
     try {
+      suppressUnhandledSocketDone(incoming);
       final reader = BufferedSocketReader(incoming);
       final res = await reader.readJsonHeader(
         maxHeaderBytes: 64 * 1024,
@@ -1501,14 +1575,6 @@ class SenderController {
     }
   }
 
-  static bool _isSocketPeerReset(SocketException e) {
-    final osError = e.osError?.errorCode;
-    return osError == 104 ||
-        osError == 10054 ||
-        osError == 32 ||
-        e.message.toLowerCase().contains('connection reset by peer');
-  }
-
   void _deliverReverseDataSocket(
     Socket sock, {
     required ListQueue<Completer<Socket>> waiters,
@@ -1544,6 +1610,7 @@ class SenderController {
   void cancel({String? reason}) {
     _isCancelled = true;
     _cancelReason = reason;
+    _fireActiveAbortListeners();
     final cancelErr = reason ?? 'Transfer Cancelled';
     if (_activeReadyCompleter != null && !_activeReadyCompleter!.isCompleted) {
       _activeReadyCompleter!.completeError(cancelErr);
@@ -1580,6 +1647,13 @@ class SenderController {
     _activeWorkerSockets.clear();
   }
 
+  void _fireActiveAbortListeners() {
+    for (final cb in _activeAbortListeners.toList()) {
+      cb();
+    }
+    _activeAbortListeners.clear();
+  }
+
   /// Maps a [SocketException] to a user-friendly error message.
   String _mapSocketError(SocketException e) {
     final msg = e.message.toLowerCase();
@@ -1602,10 +1676,7 @@ class SenderController {
         msg.contains("network is unreachable") ||
         msg.contains("software caused connection abort")) {
       return "Wi-Fi connection was interrupted. Please reconnect and try again.";
-    } else if (osError == 104 ||
-        osError == 10054 ||
-        osError == 32 ||
-        msg.contains("connection reset by peer")) {
+    } else if (isSocketPeerReset(e)) {
       return "Transfer cancelled by $peerLabel.";
     } else {
       return "Connection lost with $peerLabel. Please check your Wi-Fi or Hotspot and try again.";

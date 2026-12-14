@@ -5,8 +5,6 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
-
 import '../core/app_constants.dart';
 import '../security/device_identity_service.dart';
 
@@ -58,6 +56,7 @@ class DirectControlRequest {
   final int? frequencyMhz;
   final String? reverseToken;
   final String? targetRequestId;
+  final bool? senderCanHost5g;
   final bool isIdentityVerified;
 
   const DirectControlRequest({
@@ -75,6 +74,7 @@ class DirectControlRequest {
     this.frequencyMhz,
     this.reverseToken,
     this.targetRequestId,
+    this.senderCanHost5g,
     this.isIdentityVerified = false,
   });
 }
@@ -96,6 +96,7 @@ Future<Map<String, dynamic>> sendDirectControl({
   int? frequencyMhz,
   String? reverseToken,
   String? targetRequestId,
+  bool? senderCanHost5g,
   Duration connectTimeout = const Duration(seconds: 4),
   Duration responseTimeout = const Duration(seconds: 15),
 }) async {
@@ -157,6 +158,7 @@ Future<Map<String, dynamic>> sendDirectControl({
       'frequencyMhz': ?frequencyMhz,
       'reverseToken': ?reverseToken,
       'targetRequestId': ?targetRequestId,
+      'senderCanHost5g': ?senderCanHost5g,
     };
 
     sock.write('${jsonEncode(payload)}\n');
@@ -226,6 +228,14 @@ Uint8List buildV2EofFrame() {
   );
 }
 
+/// Marks [socket.done] as observed so tearing down a socket with buffered
+/// writes (via `destroy()` or mid-flight peer reset) never leaks an unhandled
+/// `SocketException` into the Dart Root Zone. Explicit `flush()` and `close()`
+/// calls still observe and propagate socket write errors normally.
+void suppressUnhandledSocketDone(Socket socket) {
+  unawaited(socket.done.then<void>((_) {}, onError: (_) {}));
+}
+
 /// Connects a TCP or TLS-pinned socket cleanly.
 Future<Socket> connectTransferSocket({
   required String host,
@@ -238,6 +248,7 @@ Future<Socket> connectTransferSocket({
   if (!useTls) {
     final socket = await Socket.connect(host, port, timeout: timeout);
     socket.setOption(SocketOption.tcpNoDelay, true);
+    suppressUnhandledSocketDone(socket);
     return socket;
   }
 
@@ -256,7 +267,9 @@ Future<Socket> connectTransferSocket({
     port,
     timeout: timeout,
     onBadCertificate: (X509Certificate cert) {
-      observedFingerprint = sha256.convert(cert.der).toString().toLowerCase();
+      observedFingerprint = DeviceIdentityService.fingerprintFromDerBytes(
+        cert.der,
+      );
       if (hasExpected) {
         return observedFingerprint == expectedNorm;
       }
@@ -266,10 +279,11 @@ Future<Socket> connectTransferSocket({
   );
 
   secureSocket.setOption(SocketOption.tcpNoDelay, true);
+  suppressUnhandledSocketDone(secureSocket);
 
   final peerCert = secureSocket.peerCertificate;
   final actualCertFp = peerCert != null
-      ? sha256.convert(peerCert.der).toString().toLowerCase()
+      ? DeviceIdentityService.fingerprintFromCertificate(peerCert)
       : (observedFingerprint ?? '');
   if (actualCertFp.isEmpty) {
     secureSocket.destroy();
@@ -294,6 +308,51 @@ Future<Socket> connectTransferSocket({
   }
 
   return secureSocket;
+}
+
+/// Returns true when [e] represents a peer-initiated TCP reset or broken pipe.
+bool isSocketPeerReset(SocketException e) {
+  final osError = e.osError?.errorCode;
+  return osError == 104 ||
+      osError == 10054 ||
+      osError == 32 ||
+      e.message.toLowerCase().contains('connection reset by peer');
+}
+
+/// Connects a v2 data worker using the plaintext Direct fast-data port when
+/// available, falling back transparently to the primary (TLS/TCP) control port
+/// if the fast-data port cannot be reached.
+Future<Socket> connectFastDataWithTlsFallback({
+  required String host,
+  required int primaryPort,
+  required bool useTls,
+  required Duration timeout,
+  String? expectedPeerFingerprint,
+  int? fastDataPort,
+}) async {
+  Future<Socket> connectPrimary() => connectTransferSocket(
+    host: host,
+    port: primaryPort,
+    useTls: useTls,
+    timeout: timeout,
+    expectedPeerFingerprint: expectedPeerFingerprint,
+  );
+
+  if (fastDataPort == null || fastDataPort <= 0) {
+    return connectPrimary();
+  }
+  try {
+    return await connectTransferSocket(
+      host: host,
+      port: fastDataPort,
+      useTls: false,
+      timeout: timeout,
+    );
+  } on SocketException {
+    return connectPrimary();
+  } on TimeoutException {
+    return connectPrimary();
+  }
 }
 
 Future<({ServerSocket? plain, SecureServerSocket? secure})> _bindSingleTransferPort({
@@ -441,8 +500,12 @@ class BufferedSocketReader {
   Object? _error;
   StackTrace? _errorStack;
   Completer<bool>? _waiter;
+  final Completer<void> _closedCompleter = Completer<void>();
   Uint8List _current = Uint8List(0);
   Uint8List _leftover = Uint8List(0);
+
+  bool get isClosed => _isDone;
+  Future<void> get closedFuture => _closedCompleter.future;
 
   BufferedSocketReader(Socket socket) {
     try {
@@ -477,6 +540,9 @@ class BufferedSocketReader {
     _error = error;
     _errorStack = stackTrace;
     _isDone = true;
+    if (!_closedCompleter.isCompleted) {
+      _closedCompleter.complete();
+    }
     final waiter = _waiter;
     if (waiter != null) {
       _waiter = null;
@@ -486,6 +552,9 @@ class BufferedSocketReader {
 
   void _onDone() {
     _isDone = true;
+    if (!_closedCompleter.isCompleted) {
+      _closedCompleter.complete();
+    }
     final waiter = _waiter;
     if (waiter != null) {
       _waiter = null;
@@ -647,6 +716,9 @@ class BufferedSocketReader {
 
   Future<void> cancel() async {
     _isDone = true;
+    if (!_closedCompleter.isCompleted) {
+      _closedCompleter.complete();
+    }
     _queue.clear();
     _queuedBytes = 0;
     final waiter = _waiter;
@@ -679,14 +751,12 @@ class ChunkTask {
   final String absPath;
   final int offset;
   final int length;
-  final int totalFileSize;
 
   const ChunkTask({
     required this.fileIndex,
     required this.absPath,
     required this.offset,
     required this.length,
-    required this.totalFileSize,
   });
 }
 
@@ -716,7 +786,6 @@ class ChunkWorkStealer {
         absPath: entry['absPath'] as String,
         offset: _offset,
         length: len,
-        totalFileSize: size,
       );
       _offset += len;
       if (_offset >= size) {
@@ -857,8 +926,6 @@ class TransferSpeedTracker {
   late DateTime _lastEmit;
   int _bytesSinceEmit = 0;
   double? _smoothedMbps;
-
-  double get currentSpeedMbps => _smoothedMbps ?? 0.0;
 
   void recordBytes(
     int deltaBytes,

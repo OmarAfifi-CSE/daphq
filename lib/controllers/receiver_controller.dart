@@ -16,7 +16,6 @@ export '../models/transfer_model.dart' show TransferPhase;
 export 'v2_protocol_framing.dart' show TransferAuthRequest;
 
 class _V2FileTarget {
-  final int index;
   final String partialPath;
   final String targetPath;
   final int targetSize;
@@ -37,11 +36,15 @@ class _V2FileTarget {
   Completer<void>? _pumpCompleter;
   Object? _writeError;
   bool _dirEnsured = false;
+  bool _partialTouched = false;
   bool _finalized = false;
   bool _aborted = false;
 
+  void markAborted() {
+    _aborted = true;
+  }
+
   _V2FileTarget({
-    required this.index,
     required this.partialPath,
     required this.targetPath,
     required this.targetSize,
@@ -148,6 +151,7 @@ class _V2FileTarget {
           _dirEnsured = true;
         }
         if (_raf == null) {
+          _partialTouched = true;
           onPartialCreated(partialPath);
           _raf = await File(partialPath).open(mode: FileMode.write);
           _lastWriteCursor = 0;
@@ -217,10 +221,12 @@ class _V2FileTarget {
       await _raf?.close();
     } catch (_) {}
     _raf = null;
-    if (!_finalized) {
+    if (!_finalized && (_partialTouched || _dirEnsured)) {
       try {
         final f = File(partialPath);
-        if (f.existsSync()) f.deleteSync();
+        if (await f.exists()) {
+          await f.delete();
+        }
       } catch (_) {}
       onPartialFinalized(partialPath);
     }
@@ -244,8 +250,10 @@ class _V2ReceiveSession {
   final Completer<void> _allWorkersDone = Completer<void>();
   final List<Socket> _workerSockets = <Socket>[];
   final List<Completer<void>> _budgetWaiters = <Completer<void>>[];
+  final Set<_V2FileTarget> _touchedTargets = <_V2FileTarget>{};
   ServerSocket? fastDataServer;
   StreamSubscription<Socket>? fastDataSub;
+  Future<void>? _abortFuture;
   int _pendingWriteBytes = 0;
   int _completedWorkers = 0;
   int _connectedWorkers = 0;
@@ -323,7 +331,9 @@ class _V2ReceiveSession {
     required Socket socket,
     required BufferedSocketReader reader,
   }) async {
-    if (aborted) {
+    suppressUnhandledSocketDone(socket);
+    if (aborted || isCancelled()) {
+      await reader.cancel();
       socket.destroy();
       return;
     }
@@ -336,10 +346,12 @@ class _V2ReceiveSession {
         chunkTimeout: chunkTimeout,
         isCancelled: () => aborted || isCancelled(),
         onChunk: (int fileIndex, int offset, Uint8List payload) {
+          if (aborted || isCancelled()) return null;
           if (fileIndex < 0 || fileIndex >= fileTargets.length) {
             throw const FormatException('Invalid fileIndex in frame');
           }
           final target = fileTargets[fileIndex];
+          _touchedTargets.add(target);
           target.validateAndRecordChunk(offset, payload.length);
           receivedBytes += payload.length;
           if (!aborted &&
@@ -372,7 +384,9 @@ class _V2ReceiveSession {
       }
       _workerSockets.remove(socket);
       _completedWorkers++;
-      if (_firstWorkerError == null &&
+      if (!aborted &&
+          !isCancelled() &&
+          _firstWorkerError == null &&
           _completedWorkers >= expectedStreams &&
           !_allWorkersDone.isCompleted) {
         _allWorkersDone.complete();
@@ -416,9 +430,17 @@ class _V2ReceiveSession {
     completedCleanly = true;
   }
 
-  Future<void> abort() async {
+  Future<void> abort() {
+    final existing = _abortFuture;
+    if (existing != null) return existing;
+
+    // Mark aborted, reject _allWorkersDone, wake budget waiters, and destroy
+    // worker sockets synchronously before any await so awaitWorkers() can
+    // never race with worker teardown and complete as success ("Finishing up...").
     aborted = true;
-    await closeFastDataServer();
+    if (!_allWorkersDone.isCompleted) {
+      _allWorkersDone.completeError('Transfer Cancelled');
+    }
     for (final waiter in _budgetWaiters.toList()) {
       if (!waiter.isCompleted) waiter.complete();
     }
@@ -429,12 +451,19 @@ class _V2ReceiveSession {
       } catch (_) {}
     }
     _workerSockets.clear();
-    for (final target in fileTargets) {
-      await target.abortAndCleanup();
+    for (final target in _touchedTargets) {
+      target.markAborted();
     }
-    if (!_allWorkersDone.isCompleted) {
-      _allWorkersDone.completeError('Transfer Cancelled');
-    }
+
+    final future = () async {
+      await closeFastDataServer();
+      final touched = _touchedTargets.toList(growable: false);
+      for (final target in touched) {
+        await target.abortAndCleanup();
+      }
+    }();
+    _abortFuture = future;
+    return future;
   }
 }
 
@@ -451,8 +480,32 @@ class ReceiverController {
   Socket? _activeClient;
   Socket? _closingRejectionSocket;
   Future<void> _pendingRejectionFuture = Future<void>.value();
+  Socket? _closingFinalAckSocket;
+  BufferedSocketReader? _closingFinalAckReader;
+  Future<void> _pendingFinalAckFuture = Future<void>.value();
+  bool _hasPendingFinalAck = false;
+  int _finalAckSeq = 0;
 
   Future<void> waitForPendingRejection() => _pendingRejectionFuture;
+  bool get hasPendingFinalAck => _hasPendingFinalAck;
+  Future<void> waitForPendingFinalAck() => _pendingFinalAckFuture;
+
+  /// Releases any deferred final-ACK socket/reader immediately (e.g. on
+  /// explicit server stop or before tearing down an superseded Direct session).
+  Future<void> abortPendingFinalAck() async {
+    _finalAckSeq++;
+    final pendingSocket = _closingFinalAckSocket;
+    final pendingReader = _closingFinalAckReader;
+    _closingFinalAckSocket = null;
+    _closingFinalAckReader = null;
+    _hasPendingFinalAck = false;
+    try {
+      await pendingReader?.cancel();
+    } catch (_) {}
+    try {
+      pendingSocket?.destroy();
+    } catch (_) {}
+  }
   BufferedSocketReader? _activeClientReader;
   IOSink? _activeSink;
   String? _activePartialPath;
@@ -463,6 +516,7 @@ class ReceiverController {
   bool _isCancelled = false;
   String? _cancelReason;
   bool _isActiveTransferCancelled = false;
+  bool get isActiveTransferCancelled => _isActiveTransferCancelled || _isCancelled;
   String? _activeTransferCancelReason;
   String? _currentSenderDeviceName;
   Map<String, dynamic>? lastReceivedMetadata;
@@ -484,12 +538,12 @@ class ReceiverController {
     required String saveDirectory,
     required String deviceName,
     required Function(TransferModel) onUpdate,
-    required Future<bool> Function(
+    Future<bool> Function(
       String senderIp,
       String senderDeviceName,
       int fileCount,
       double totalSizeMB,
-    )
+    )?
     onRequestAuth,
     required void Function() onDone,
     void Function()? onAuthDismissed,
@@ -556,7 +610,7 @@ class ReceiverController {
       currentPhase = TransferPhase.idle;
       onUpdate(
         TransferModel(
-          status: "Ready & Waiting as $deviceName",
+          status: "",
           phase: TransferPhase.idle,
         ),
       );
@@ -757,7 +811,7 @@ class ReceiverController {
         deviceName: deviceName,
         createdDirs: createdDirs,
         onUpdate: onUpdate,
-        onRequestAuth: onRequestAuth ?? (_, _, _, _) async => false,
+        onRequestAuth: onRequestAuth,
         onRequestAuthV2: onRequestAuthV2,
         onAuthDismissed: onAuthDismissed,
         freeBytesProvider: freeBytesProvider,
@@ -814,7 +868,7 @@ class ReceiverController {
     required String deviceName,
     required Set<String> createdDirs,
     required Function(TransferModel) onUpdate,
-    required Future<bool> Function(String, String, int, double) onRequestAuth,
+    required Future<bool> Function(String, String, int, double)? onRequestAuth,
     required Future<bool> Function(TransferAuthRequest)? onRequestAuthV2,
     required Future<Map<String, dynamic>> Function(DirectControlRequest)?
         onDirectControlRequest,
@@ -832,6 +886,7 @@ class ReceiverController {
       client.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
 
+    suppressUnhandledSocketDone(client);
     final reader = BufferedSocketReader(client);
     try {
       final headerResult = await reader.readJsonHeader(
@@ -938,7 +993,7 @@ class ReceiverController {
         currentPhase = TransferPhase.idle;
         onUpdate(
           TransferModel(
-            status: "Ready & Waiting...",
+            status: "",
             phase: TransferPhase.idle,
           ),
         );
@@ -948,39 +1003,6 @@ class ReceiverController {
     } catch (_) {
       client.destroy();
     }
-  }
-
-  static bool _verifySignedPeerProof({
-    required String sessionOrRequestId,
-    required String? senderPeerId,
-    required String? senderFp,
-    required String? senderCertPem,
-    required String? senderProof,
-    required String? serverFpForProof,
-  }) {
-    if (sessionOrRequestId.isEmpty ||
-        senderPeerId == null ||
-        senderPeerId.isEmpty ||
-        senderFp == null ||
-        senderFp.length != 64 ||
-        senderCertPem == null ||
-        senderProof == null ||
-        serverFpForProof == null ||
-        serverFpForProof.isEmpty) {
-      return false;
-    }
-    final String msg = DeviceIdentityService.buildAuthProofMessage(
-      sessionId: sessionOrRequestId,
-      senderPeerId: senderPeerId,
-      senderFingerprint: senderFp,
-      serverFingerprint: serverFpForProof,
-    );
-    return DeviceIdentityService.verifyAuthProof(
-      senderCertPem: senderCertPem,
-      expectedFingerprint: senderFp,
-      message: msg,
-      signatureB64: senderProof,
-    );
   }
 
   Future<void> _handleDirectControlSocket({
@@ -1018,7 +1040,7 @@ class ReceiverController {
 
     final bool verified = isTlsConnection &&
         localIdentity != null &&
-        _verifySignedPeerProof(
+        DeviceIdentityService.verifySignedPeerProof(
           sessionOrRequestId: requestId,
           senderPeerId: senderPeerId,
           senderFp: senderFp,
@@ -1059,6 +1081,7 @@ class ReceiverController {
       frequencyMhz: (header['frequencyMhz'] as num?)?.toInt(),
       reverseToken: header['reverseToken'] as String?,
       targetRequestId: header['targetRequestId'] as String?,
+      senderCanHost5g: header['senderCanHost5g'] as bool?,
       isIdentityVerified: true,
     );
 
@@ -1079,7 +1102,7 @@ class ReceiverController {
     required String deviceName,
     required Set<String> createdDirs,
     required Function(TransferModel) onUpdate,
-    required Future<bool> Function(String, String, int, double) onRequestAuth,
+    required Future<bool> Function(String, String, int, double)? onRequestAuth,
     required Future<bool> Function(TransferAuthRequest)? onRequestAuthV2,
     required void Function()? onAuthDismissed,
     required Future<int?> Function()? freeBytesProvider,
@@ -1175,7 +1198,7 @@ class ReceiverController {
                 reverseConnectTarget.expectedFingerprint?.trim().toLowerCase())
             : localIdentity?.certFingerprint.trim().toLowerCase();
 
-        final bool proofOk = _verifySignedPeerProof(
+        final bool proofOk = DeviceIdentityService.verifySignedPeerProof(
           sessionOrRequestId: (metadata["sessionId"] as String?) ?? '',
           senderPeerId: senderPeerId,
           senderFp: senderFp,
@@ -1211,12 +1234,16 @@ class ReceiverController {
                     isIdentityVerified: isIdentityVerified,
                   ),
                 )
-              : onRequestAuth(
-                  client.remoteAddress.address,
-                  _currentSenderDeviceName ?? "Unknown Device",
-                  rawFiles.isNotEmpty ? rawFiles.length : emptyDirsInput.length,
-                  totalSizeMB,
-                ))
+              : (onRequestAuth != null
+                  ? onRequestAuth(
+                      client.remoteAddress.address,
+                      _currentSenderDeviceName ?? "Unknown Device",
+                      rawFiles.isNotEmpty
+                          ? rawFiles.length
+                          : emptyDirsInput.length,
+                      totalSizeMB,
+                    )
+                  : Future<bool>.value(false)))
           .timeout(
         const Duration(minutes: AppConstants.authTimeoutMinutes),
         onTimeout: () {
@@ -1231,7 +1258,7 @@ class ReceiverController {
         currentPhase = TransferPhase.idle;
         onUpdate(
           TransferModel(
-            status: "Transfer Rejected. Ready & Waiting...",
+            status: "Transfer Rejected",
             phase: TransferPhase.idle,
           ),
         );
@@ -1258,15 +1285,15 @@ class ReceiverController {
             backgroundLinger: true,
           );
           isRejected = true;
-          currentPhase = TransferPhase.idle;
+          currentPhase = TransferPhase.failed;
           final freeMb = (freeBytes / 1024 / 1024).toStringAsFixed(1);
           onUpdate(
             TransferModel(
               status:
-                  "Transfer rejected: Not enough space "
+                  "Not enough space "
                   "(need ${(totalSizeMB).toStringAsFixed(1)} MB, "
-                  "$freeMb MB available). Ready & Waiting...",
-              phase: TransferPhase.idle,
+                  "$freeMb MB available).",
+              phase: TransferPhase.failed,
             ),
           );
           return;
@@ -1329,7 +1356,6 @@ class ReceiverController {
           );
           targets.add(
             _V2FileTarget(
-              index: i,
               partialPath: '$savePath.daphq-partial',
               targetPath: savePath,
               targetSize: fileMeta["size"] as int,
@@ -1355,6 +1381,7 @@ class ReceiverController {
           ),
           isCancelled: () => _isCancelled || _isActiveTransferCancelled,
           onProgress: (deltaBytes, activeFileName) {
+            if (_isCancelled || _isActiveTransferCancelled) return;
             received += deltaBytes;
             speedTracker.recordBytes(deltaBytes, activeFileName, (speed, name) {
               onUpdate(
@@ -1518,44 +1545,16 @@ class ReceiverController {
             final workerIdx = w;
             unawaited(() async {
               try {
-                Socket workerSocket;
-                if (useFastRawData) {
-                  try {
-                    workerSocket = await connectTransferSocket(
-                      host: reverseConnectTarget.ip,
-                      port: fastDataPort,
-                      useTls: false,
-                      timeout: const Duration(seconds: 15),
-                    );
-                  } on SocketException {
-                    workerSocket = await connectTransferSocket(
-                      host: reverseConnectTarget.ip,
-                      port: reverseConnectTarget.port,
-                      useTls: reverseConnectTarget.useTls,
-                      timeout: const Duration(seconds: 15),
-                      expectedPeerFingerprint:
-                          reverseConnectTarget.expectedFingerprint,
-                    );
-                  } on TimeoutException {
-                    workerSocket = await connectTransferSocket(
-                      host: reverseConnectTarget.ip,
-                      port: reverseConnectTarget.port,
-                      useTls: reverseConnectTarget.useTls,
-                      timeout: const Duration(seconds: 15),
-                      expectedPeerFingerprint:
-                          reverseConnectTarget.expectedFingerprint,
-                    );
-                  }
-                } else {
-                  workerSocket = await connectTransferSocket(
-                    host: reverseConnectTarget.ip,
-                    port: reverseConnectTarget.port,
-                    useTls: reverseConnectTarget.useTls,
-                    timeout: const Duration(seconds: 15),
-                    expectedPeerFingerprint:
-                        reverseConnectTarget.expectedFingerprint,
-                  );
-                }
+                final Socket workerSocket =
+                    await connectFastDataWithTlsFallback(
+                  host: reverseConnectTarget.ip,
+                  primaryPort: reverseConnectTarget.port,
+                  useTls: reverseConnectTarget.useTls,
+                  timeout: const Duration(seconds: 15),
+                  expectedPeerFingerprint:
+                      reverseConnectTarget.expectedFingerprint,
+                  fastDataPort: useFastRawData ? fastDataPort : null,
+                );
                 workerSocket.write(
                   '${jsonEncode({
                     "v": 2,
@@ -1613,6 +1612,12 @@ class ReceiverController {
           ),
         );
 
+        if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
+          throw _activeTransferCancelReason ??
+              _cancelReason ??
+              'Transfer Cancelled';
+        }
+
         currentPhase = TransferPhase.finalizing;
         onUpdate(
           TransferModel(
@@ -1627,10 +1632,20 @@ class ReceiverController {
 
         await v2Session.finalizeAndVerify();
 
+        if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
+          throw _activeTransferCancelReason ??
+              _cancelReason ??
+              'Transfer Cancelled';
+        }
+
         // Finalize any 0-byte files in the batch only after workers complete cleanly
         // so aborted or rejected transfers never leave empty stray files behind.
         for (final entry in rawFiles) {
-          if (_isCancelled || _isActiveTransferCancelled) break;
+          if (_isCancelled || _isActiveTransferCancelled) {
+            throw _activeTransferCancelReason ??
+                _cancelReason ??
+                'Transfer Cancelled';
+          }
           if ((entry["size"] as int) == 0) {
             final zeroPath = _resolveContainmentCheckedPath(
               saveDirectory,
@@ -1638,7 +1653,7 @@ class ReceiverController {
             );
             final parentPath = p.dirname(zeroPath);
             if (!createdDirs.contains(parentPath)) {
-              Directory(parentPath).createSync(recursive: true);
+              await Directory(parentPath).create(recursive: true);
               createdDirs.add(parentPath);
             }
             final partialPath = '$zeroPath.daphq-partial';
@@ -1922,6 +1937,11 @@ class ReceiverController {
           finalizedEmptyDirs is List &&
           finalizedEmptyDirs.isNotEmpty) {
         for (final dirEntry in finalizedEmptyDirs) {
+          if (_isCancelled || _isActiveTransferCancelled) {
+            throw _activeTransferCancelReason ??
+                _cancelReason ??
+                'Transfer Cancelled';
+          }
           if (dirEntry is! String) continue;
           final dirPath = _resolveContainmentCheckedPath(
             saveDirectory,
@@ -1929,30 +1949,19 @@ class ReceiverController {
           );
           if (!createdDirs.contains(dirPath) &&
               !FileSystemEntity.isFileSync(dirPath)) {
-            Directory(dirPath).createSync(recursive: true);
+            await Directory(dirPath).create(recursive: true);
             createdDirs.add(dirPath);
           }
         }
       }
 
-      try {
-        client.write('${jsonEncode({"s": "d"})}\n');
-        await client.flush().timeout(
-          const Duration(milliseconds: 500),
-          onTimeout: () {},
-        );
-        // Gracefully close TLS/TCP and wait briefly for the sender to read "s":"d"
-        // and close its end BEFORE we emit TransferPhase.done (which may tear down
-        // the hosted Direct Wi-Fi AP) and before finally calls client.destroy().
-        await client.close().timeout(
-          const Duration(milliseconds: 250),
-          onTimeout: () {},
-        );
-        await Future.any<void>(<Future<void>>[
-          client.done.then<void>((_) {}, onError: (_) {}),
-          Future<void>.delayed(const Duration(milliseconds: 200)),
-        ]);
-      } catch (_) {}
+      if (_isCancelled || _isActiveTransferCancelled) {
+        throw _activeTransferCancelReason ??
+            _cancelReason ??
+            'Transfer Cancelled';
+      }
+
+      await _sendFinalAckAndClose(client, reader);
 
       stopwatch.stop();
       final double finalMB = received / 1024 / 1024;
@@ -1990,12 +1999,7 @@ class ReceiverController {
       if (_isCancelled || _isActiveTransferCancelled || e is TimeoutException) {
         currentPhase = TransferPhase.cancelled;
       } else if (e is SocketException) {
-        final osError = e.osError?.errorCode;
-        final msg = e.message.toLowerCase();
-        currentPhase = (osError == 104 ||
-                osError == 10054 ||
-                osError == 32 ||
-                msg.contains('connection reset by peer'))
+        currentPhase = isSocketPeerReset(e)
             ? TransferPhase.cancelled
             : TransferPhase.failed;
       } else if (e.toString().toLowerCase().contains('transfer cancelled')) {
@@ -2060,7 +2064,7 @@ class ReceiverController {
         }
         onUpdate(
           TransferModel(
-            status: "$errorMsg. Ready & Waiting...",
+            status: "$errorMsg.",
             transferred: received / 1024 / 1024,
             totalSize: totalExpectedBytes / 1024 / 1024,
             progress:
@@ -2083,14 +2087,16 @@ class ReceiverController {
           await v2Session.abort();
         }
         for (final partial in _activePartialPaths.toList()) {
-          _safeDeleteFile(partial);
+          await _safeDeleteFileAsync(partial);
         }
         _activePartialPaths.clear();
         if (_activePartialPath != null) {
-          _safeDeleteFile(_activePartialPath!);
+          await _safeDeleteFileAsync(_activePartialPath!);
           _activePartialPath = null;
         }
-        await reader.cancel();
+        if (!identical(_closingFinalAckReader, reader)) {
+          await reader.cancel();
+        }
       } catch (_) {}
       if (identical(_activeV2Session, v2Session)) {
         _activeV2Session = null;
@@ -2102,7 +2108,8 @@ class ReceiverController {
       _hasActiveTransfer = false;
       try {
         await waitForPendingRejection();
-        if (!identical(_closingRejectionSocket, client)) {
+        if (!identical(_closingRejectionSocket, client) &&
+            !identical(_closingFinalAckSocket, client)) {
           client.destroy();
         }
       } catch (_) {}
@@ -2113,12 +2120,7 @@ class ReceiverController {
     if (_isCancelled || e is TimeoutException) {
       currentPhase = TransferPhase.cancelled;
     } else if (e is SocketException) {
-      final osError = e.osError?.errorCode;
-      final msg = e.message.toLowerCase();
-      currentPhase = (osError == 104 ||
-              osError == 10054 ||
-              osError == 32 ||
-              msg.contains('connection reset by peer'))
+      currentPhase = isSocketPeerReset(e)
           ? TransferPhase.cancelled
           : TransferPhase.failed;
     } else {
@@ -2133,27 +2135,12 @@ class ReceiverController {
         ),
       );
     } else if (e is SocketException) {
-      final msg = e.message.toLowerCase();
-      final osError = e.osError?.errorCode;
-      if (osError == 104 ||
-          osError == 10054 ||
-          osError == 32 ||
-          msg.contains("connection reset by peer")) {
-        onUpdate(
-          TransferModel(
-            status:
-                "Transfer cancelled by ${_currentSenderDeviceName ?? 'the other device'}.",
-            phase: TransferPhase.cancelled,
-          ),
-        );
-      } else {
-        onUpdate(
-          TransferModel(
-            status: "Connection lost. Please check your Wi-Fi or Hotspot connection.",
-            phase: TransferPhase.failed,
-          ),
-        );
-      }
+      onUpdate(
+        TransferModel(
+          status: _mapReceiverSocketError(e),
+          phase: currentPhase,
+        ),
+      );
     } else if (e is TimeoutException) {
       onUpdate(
         TransferModel(
@@ -2261,6 +2248,15 @@ class ReceiverController {
     try {
       final f = File(path);
       if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
+  }
+
+  static Future<void> _safeDeleteFileAsync(String path) async {
+    try {
+      final f = File(path);
+      if (await f.exists()) {
+        await f.delete();
+      }
     } catch (_) {}
   }
 
@@ -2409,6 +2405,79 @@ class ReceiverController {
     }
   }
 
+  /// Sends the final `{"s":"d"}` acknowledgment and closes TLS/TCP cleanly.
+  ///
+  /// Waits up to 150 ms inline so normal fast transfers settle synchronously;
+  /// if the sender hasn't finished reading `{"s":"d"}` yet (e.g. first 5 GHz
+  /// Direct Wi-Fi TX delay), keeps the socket & Direct Wi-Fi AP alive via
+  /// [_pendingFinalAckFuture] for up to 2.5 s without stalling UI completion.
+  Future<void> _sendFinalAckAndClose(
+    Socket client,
+    BufferedSocketReader reader,
+  ) async {
+    try {
+      client.write('${jsonEncode({"s": "d"})}\n');
+      await client.flush().timeout(
+        const Duration(milliseconds: 500),
+        onTimeout: () {},
+      );
+      await client.close().timeout(
+        const Duration(milliseconds: 250),
+        onTimeout: () {},
+      );
+      if (!reader.isClosed) {
+        await Future.any<void>(<Future<void>>[
+          reader.closedFuture,
+          Future<void>.delayed(const Duration(milliseconds: 150)),
+        ]);
+      }
+      if (reader.isClosed) return;
+    } catch (_) {
+      return;
+    }
+
+    if (_closingFinalAckSocket != null &&
+        !identical(_closingFinalAckSocket, client)) {
+      await abortPendingFinalAck();
+    }
+    final int seq = ++_finalAckSeq;
+    _closingFinalAckSocket = client;
+    _closingFinalAckReader = reader;
+    _hasPendingFinalAck = true;
+
+    Future<void> finishFinalAck() async {
+      try {
+        if (!reader.isClosed) {
+          await Future.any<void>(<Future<void>>[
+            reader.closedFuture,
+            Future<void>.delayed(const Duration(milliseconds: 2500)),
+          ]);
+        }
+      } catch (_) {
+      } finally {
+        if (seq == _finalAckSeq) {
+          _hasPendingFinalAck = false;
+        }
+        try {
+          await reader.cancel();
+        } catch (_) {}
+        try {
+          client.destroy();
+        } catch (_) {}
+        if (identical(_closingFinalAckSocket, client)) {
+          _closingFinalAckSocket = null;
+        }
+        if (identical(_closingFinalAckReader, reader)) {
+          _closingFinalAckReader = null;
+        }
+      }
+    }
+
+    final Future<void> ackLinger = finishFinalAck();
+    _pendingFinalAckFuture = ackLinger;
+    unawaited(ackLinger);
+  }
+
   /// Sends a REJECTED control frame and flushes/closes TLS cleanly before destroy
   /// so the sender observes the rejection instead of racing an abrupt RST or
   /// premature Direct Wi-Fi teardown.
@@ -2496,6 +2565,7 @@ class ReceiverController {
     _cancelReason = reason;
     _isActiveTransferCancelled = true;
     _activeTransferCancelReason = reason;
+    unawaited(abortPendingFinalAck());
     _abortActiveControlAndWorkers();
     _plainServer?.close();
     _secureServer?.close();
@@ -2504,12 +2574,7 @@ class ReceiverController {
   }
 
   String _mapReceiverSocketError(SocketException e) {
-    final msg = e.message.toLowerCase();
-    final osError = e.osError?.errorCode;
-    if (osError == 104 ||
-        osError == 10054 ||
-        osError == 32 ||
-        msg.contains("connection reset by peer")) {
+    if (isSocketPeerReset(e)) {
       return "Transfer cancelled by ${_currentSenderDeviceName ?? 'the other device'}.";
     } else {
       return "Connection lost. Please check your Wi-Fi or Hotspot connection.";
