@@ -308,6 +308,8 @@ class _V2ReceiveSession {
     }
   }
 
+  Object? get firstWorkerError => _firstWorkerError;
+
   void notifyWriteError(Object error) {
     _firstWorkerError ??= error;
     for (final waiter in _budgetWaiters.toList()) {
@@ -517,6 +519,9 @@ class ReceiverController {
   final Set<String> _activePartialPaths = <String>{};
   _V2ReceiveSession? _activeV2Session;
   bool _hasActiveTransfer = false;
+  bool get hasActiveTransfer => _hasActiveTransfer;
+  bool? _activeTransferIsPrivateDirect;
+  bool? get activeTransferIsPrivateDirect => _activeTransferIsPrivateDirect;
   void Function()? _activeAuthDismissCallback;
   bool _isCancelled = false;
   String? _cancelReason;
@@ -563,6 +568,7 @@ class ReceiverController {
     int? Function()? directFrequencyProvider,
     Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
+    bool Function(String peerIp)? isPrivateDirectLinkForPeer,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
@@ -641,6 +647,7 @@ class ReceiverController {
             directFrequencyProvider: directFrequencyProvider,
             resolveDirectFrequency: resolveDirectFrequency,
             isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
+            isPrivateDirectLinkForPeer: isPrivateDirectLinkForPeer,
             onPeerReportedFrequency: onPeerReportedFrequency,
             isBusyProvider: isBusyProvider,
             maxParallelStreams: maxParallelStreams,
@@ -664,6 +671,7 @@ class ReceiverController {
       _activeClientReader = null;
       _activeSink = null;
       _hasActiveTransfer = false;
+      _activeTransferIsPrivateDirect = null;
       _isCancelled = false;
       onDone();
     }
@@ -694,10 +702,17 @@ class ReceiverController {
     int? directFrequencyMhz,
     bool isPrivateDirectLink = false,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
+    bool Function()? isAborted,
+    Future<void>? abortSignal,
+    bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
     void Function()? onDone,
   }) async {
-    if (_hasActiveTransfer || _activeClient != null || _activeSink != null) {
+    if (_hasActiveTransfer ||
+        _activeClient != null ||
+        _activeSink != null ||
+        (isAborted?.call() ?? false) ||
+        (isBusyProvider?.call() ?? false)) {
       return;
     }
     _isCancelled = false;
@@ -710,6 +725,33 @@ class ReceiverController {
     BufferedSocketReader? reader;
     bool ownsActiveSlot = false;
     bool bailedBecauseBusy = false;
+    bool abortedLocally = false;
+    bool finished = false;
+    bool isAbortedNow() =>
+        _isCancelled ||
+        _isActiveTransferCancelled ||
+        abortedLocally ||
+        (isAborted?.call() ?? false);
+
+    if (abortSignal != null) {
+      unawaited(
+        abortSignal.then((_) {
+          if (finished) return;
+          abortedLocally = true;
+          if (ownsActiveSlot) {
+            if (currentPhase != TransferPhase.done) {
+              cancelActiveTransfer(reason: 'Direct session closed');
+            }
+          } else {
+            unawaited(reader?.cancel());
+            try {
+              controlSocket?.destroy();
+            } catch (_) {}
+          }
+        }),
+      );
+    }
+
     try {
       String? pinnedSenderFp = (expectedSenderFingerprint != null &&
               expectedSenderFingerprint.trim().isNotEmpty)
@@ -720,7 +762,7 @@ class ReceiverController {
       final DateTime connectDeadline =
           DateTime.now().add(const Duration(seconds: 8));
       for (int attempt = 0; attempt < maxConnectAttempts; attempt++) {
-        if (_isCancelled || _isActiveTransferCancelled) {
+        if (isAbortedNow() || (isBusyProvider?.call() ?? false)) {
           return;
         }
         try {
@@ -745,8 +787,8 @@ class ReceiverController {
         } on SocketException {
           if (attempt + 1 >= maxConnectAttempts ||
               DateTime.now().isAfter(connectDeadline) ||
-              _isCancelled ||
-              _isActiveTransferCancelled) {
+              isAbortedNow() ||
+              (isBusyProvider?.call() ?? false)) {
             rethrow;
           }
           await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -756,7 +798,7 @@ class ReceiverController {
         return;
       }
 
-      if (_isCancelled || _isActiveTransferCancelled) {
+      if (isAbortedNow()) {
         controlSocket.destroy();
         return;
       }
@@ -790,13 +832,16 @@ class ReceiverController {
           seconds: AppConstants.transferTimeoutSeconds,
         ),
       );
-      if (headerResult == null || _isCancelled || _isActiveTransferCancelled) {
+      if (headerResult == null || isAbortedNow()) {
         await reader.cancel();
         controlSocket.destroy();
         return;
       }
 
-      if (_hasActiveTransfer || _activeClient != null || _activeSink != null) {
+      if (_hasActiveTransfer ||
+          _activeClient != null ||
+          _activeSink != null ||
+          (isBusyProvider?.call() ?? false)) {
         bailedBecauseBusy = true;
         await reader.cancel();
         await _sendRejectionAndClose(controlSocket, reason: "BUSY");
@@ -848,10 +893,12 @@ class ReceiverController {
         _handleOuterReceiverError(e, onUpdate);
       }
     } finally {
+      finished = true;
       if (ownsActiveSlot) {
         _activeAuthDismissCallback?.call();
         _activeAuthDismissCallback = null;
         _hasActiveTransfer = false;
+        _activeTransferIsPrivateDirect = null;
         _activeClient = null;
         _activeClientReader = null;
         _activeSink = null;
@@ -863,7 +910,7 @@ class ReceiverController {
           controlSocket?.destroy();
         } catch (_) {}
       }
-      if (!bailedBecauseBusy) {
+      if (!bailedBecauseBusy && !abortedLocally && !(isAborted?.call() ?? false)) {
         onDone?.call();
       }
     }
@@ -886,6 +933,7 @@ class ReceiverController {
     int? Function()? directFrequencyProvider,
     Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
+    bool Function(String peerIp)? isPrivateDirectLinkForPeer,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
     required int maxParallelStreams,
@@ -987,6 +1035,7 @@ class ReceiverController {
         directFrequencyProvider: directFrequencyProvider,
         resolveDirectFrequency: resolveDirectFrequency,
         isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
+        isPrivateDirectLinkForPeer: isPrivateDirectLinkForPeer,
         onPeerReportedFrequency: onPeerReportedFrequency,
         maxParallelStreams: maxParallelStreams,
       );
@@ -1120,6 +1169,7 @@ class ReceiverController {
     int? Function()? directFrequencyProvider,
     Future<int?> Function()? resolveDirectFrequency,
     bool Function()? isPrivateDirectLinkProvider,
+    bool Function(String peerIp)? isPrivateDirectLinkForPeer,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     required int maxParallelStreams,
     ({
@@ -1145,6 +1195,12 @@ class ReceiverController {
       originalName = metadata["fileName"]?.toString();
       _currentSenderDeviceName =
           metadata["senderDeviceName"]?.toString() ?? "the other device";
+      final String expectedControlPeerIp = client.remoteAddress.address;
+      final bool isPrivateDirectLink =
+          SmartLinkEvaluator.isPrivateDirectLinkIp(expectedControlPeerIp) ||
+          (isPrivateDirectLinkForPeer?.call(expectedControlPeerIp) ?? false) ||
+          (isPrivateDirectLinkProvider?.call() ?? false);
+      _activeTransferIsPrivateDirect = isPrivateDirectLink;
 
       final rawFiles = metadata["files"];
       final rawEmptyDirs = metadata["emptyDirs"];
@@ -1334,10 +1390,6 @@ class ReceiverController {
 
       final speedTracker = TransferSpeedTracker();
 
-      final String expectedControlPeerIp = client.remoteAddress.address;
-      final bool isPrivateDirectLink =
-          SmartLinkEvaluator.isPrivateDirectLinkIp(expectedControlPeerIp) ||
-          (isPrivateDirectLinkProvider?.call() ?? false);
       // Only propagate peer-reported link frequency AFTER auth succeeds and
       // ONLY on verified private Direct P2P / Hotspot links — never allow
       // Router LAN metadata to poison local Direct link state.
@@ -1499,12 +1551,15 @@ class ReceiverController {
         }
       }
 
-      int? readyFreqMhz = directFrequencyProvider?.call();
-      if ((readyFreqMhz == null || readyFreqMhz <= 0) &&
-          resolveDirectFrequency != null) {
-        try {
-          readyFreqMhz = await resolveDirectFrequency();
-        } catch (_) {}
+      int? readyFreqMhz;
+      if (isPrivateDirectLink) {
+        readyFreqMhz = directFrequencyProvider?.call();
+        if ((readyFreqMhz == null || readyFreqMhz <= 0) &&
+            resolveDirectFrequency != null) {
+          try {
+            readyFreqMhz = await resolveDirectFrequency();
+          } catch (_) {}
+        }
       }
       if (_isCancelled || _isActiveTransferCancelled) {
         throw _activeTransferCancelReason ??
@@ -1627,8 +1682,13 @@ class ReceiverController {
                 }
               } catch (_) {}
             },
-            onError: (_) {
+            onError: (err) {
               if (!activeV2.completedCleanly) {
+                if (!_isCancelled &&
+                    !_isActiveTransferCancelled &&
+                    err is SocketException) {
+                  activeV2.notifyWriteError(err);
+                }
                 unawaited(activeV2.abort());
               }
             },
@@ -1667,6 +1727,11 @@ class ReceiverController {
         try {
           await v2Session.finalizeAndVerify();
         } catch (e) {
+          if (!_isCancelled &&
+              !_isActiveTransferCancelled &&
+              v2Session.firstWorkerError is SocketException) {
+            throw v2Session.firstWorkerError!;
+          }
           if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
             throw _activeTransferCancelReason ??
                 _cancelReason ??
@@ -1675,6 +1740,11 @@ class ReceiverController {
           rethrow;
         }
 
+        if (!_isCancelled &&
+            !_isActiveTransferCancelled &&
+            v2Session.firstWorkerError is SocketException) {
+          throw v2Session.firstWorkerError!;
+        }
         if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
           throw _activeTransferCancelReason ??
               _cancelReason ??
@@ -2163,6 +2233,7 @@ class ReceiverController {
       _activeClientReader = null;
       _activeSink = null;
       _hasActiveTransfer = false;
+      _activeTransferIsPrivateDirect = null;
       try {
         await waitForPendingRejection();
         if (!identical(_closingRejectionSocket, client) &&
@@ -2486,6 +2557,24 @@ class ReceiverController {
         !identical(_closingFinalAckSocket, client)) {
       await abortPendingFinalAck();
     }
+    final int seq = ++_finalAckSeq;
+    _closingFinalAckSocket = client;
+    _closingFinalAckReader = reader;
+    _hasPendingFinalAck = true;
+
+    void clearIfOwned() {
+      if (seq == _finalAckSeq) {
+        _hasPendingFinalAck = false;
+        _pendingFinalAckFuture = Future<void>.value();
+      }
+      if (identical(_closingFinalAckSocket, client)) {
+        _closingFinalAckSocket = null;
+      }
+      if (identical(_closingFinalAckReader, reader)) {
+        _closingFinalAckReader = null;
+      }
+    }
+
     try {
       client.write('${jsonEncode({"s": "d"})}\n');
       await client.flush().timeout(
@@ -2496,7 +2585,7 @@ class ReceiverController {
         const Duration(milliseconds: 250),
         onTimeout: () {},
       );
-      if (!reader.isClosed) {
+      if (!reader.isClosed && !_isCancelled && seq == _finalAckSeq) {
         final inlineDone = Completer<void>();
         final inlineTimer = Timer(const Duration(milliseconds: 150), () {
           if (!inlineDone.isCompleted) inlineDone.complete();
@@ -2509,26 +2598,31 @@ class ReceiverController {
         await inlineDone.future;
         inlineTimer.cancel();
       }
-      if (reader.isClosed) {
-        _hasPendingFinalAck = false;
-        _pendingFinalAckFuture = Future<void>.value();
+      if (reader.isClosed || _isCancelled || seq != _finalAckSeq) {
+        clearIfOwned();
+        try {
+          await reader.cancel();
+        } catch (_) {}
+        try {
+          client.destroy();
+        } catch (_) {}
         return;
       }
     } catch (_) {
-      _hasPendingFinalAck = false;
-      _pendingFinalAckFuture = Future<void>.value();
+      clearIfOwned();
+      try {
+        await reader.cancel();
+      } catch (_) {}
+      try {
+        client.destroy();
+      } catch (_) {}
       return;
     }
-
-    final int seq = ++_finalAckSeq;
-    _closingFinalAckSocket = client;
-    _closingFinalAckReader = reader;
-    _hasPendingFinalAck = true;
 
     Future<void> finishFinalAck() async {
       Timer? lingerTimer;
       try {
-        if (!reader.isClosed) {
+        if (!reader.isClosed && !_isCancelled && seq == _finalAckSeq) {
           final done = Completer<void>();
           lingerTimer = Timer(const Duration(milliseconds: 2500), () {
             if (!done.isCompleted) done.complete();
@@ -2543,21 +2637,13 @@ class ReceiverController {
       } catch (_) {
       } finally {
         lingerTimer?.cancel();
-        if (seq == _finalAckSeq) {
-          _hasPendingFinalAck = false;
-        }
+        clearIfOwned();
         try {
           await reader.cancel();
         } catch (_) {}
         try {
           client.destroy();
         } catch (_) {}
-        if (identical(_closingFinalAckSocket, client)) {
-          _closingFinalAckSocket = null;
-        }
-        if (identical(_closingFinalAckReader, reader)) {
-          _closingFinalAckReader = null;
-        }
       }
     }
 

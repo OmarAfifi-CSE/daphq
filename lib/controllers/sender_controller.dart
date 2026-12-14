@@ -123,8 +123,13 @@ class SenderController {
     double totalSizeBytes = 0;
     String? originalName;
     bool sentMetadataHeader = false;
+    Object? controlAbortError;
     bool isTransferAborted() =>
-        _isCancelled || myTransferSeq != _activeTransferSeq;
+        _isCancelled ||
+        myTransferSeq != _activeTransferSeq ||
+        controlAbortError != null;
+    Object activeAbortError() =>
+        controlAbortError ?? _cancelReason ?? 'Transfer Cancelled';
     void emitUpdate(TransferModel model) {
       if (myTransferSeq == _activeTransferSeq) {
         onUpdate(model);
@@ -349,7 +354,7 @@ class SenderController {
         required bool Function() isAborted,
       }) async {
         if (isAborted()) {
-          throw _cancelReason ?? 'Transfer Cancelled';
+          throw activeAbortError();
         }
         final done = Completer<void>();
         bool timedOut = false;
@@ -389,7 +394,7 @@ class SenderController {
         }
 
         if (isAborted()) {
-          throw _cancelReason ?? 'Transfer Cancelled';
+          throw activeAbortError();
         }
         if (timedOut) {
           try {
@@ -418,6 +423,11 @@ class SenderController {
         if (myTransferSeq == _activeTransferSeq) {
           _reversePlainServer = localReversePlainServer;
           _reverseSecureServer = localReverseSecureServer;
+        }
+        if (isTransferAborted() ||
+            (localReverseSecureServer == null &&
+                localReversePlainServer == null)) {
+          throw activeAbortError();
         }
         final int boundPort =
             localReverseSecureServer?.port ??
@@ -722,12 +732,18 @@ class SenderController {
             doneCompleter: doneCompleter,
             controlSocket: controlSocket,
             disconnectError: err,
+            onControlAbort: (abortErr) {
+              controlAbortError ??= abortErr;
+            },
           ),
           onDone: () => _handleControlChannelDisconnect(
             transferSeq: myTransferSeq,
             readyCompleter: readyCompleter,
             doneCompleter: doneCompleter,
             controlSocket: controlSocket,
+            onControlAbort: (abortErr) {
+              controlAbortError ??= abortErr;
+            },
           ),
         ),
       );
@@ -829,6 +845,9 @@ class SenderController {
           observedPeerFp = readyReceiverFp;
           if (onVerifyPeerFingerprint != null) {
             final allowed = await onVerifyPeerFingerprint(readyReceiverFp);
+            if (isTransferAborted()) {
+              throw activeAbortError();
+            }
             if (!allowed) {
               throw const HandshakeException(
                 'Reverse receiver TLS certificate rejected by trust policy',
@@ -838,6 +857,9 @@ class SenderController {
         }
       }
 
+      if (isTransferAborted()) {
+        throw activeAbortError();
+      }
       stopwatch.start();
       emitUpdate(
         TransferModel(
@@ -876,10 +898,7 @@ class SenderController {
 
         bool sessionAborted = false;
         Object? firstWorkerError;
-        bool isWorkerAborted() =>
-            _isCancelled ||
-            sessionAborted ||
-            myTransferSeq != _activeTransferSeq;
+        bool isWorkerAborted() => isTransferAborted() || sessionAborted;
 
         Future<Socket> acquireWorkerSocket(int workerIdx) async {
           if (listenForReverseReceiver) {
@@ -939,7 +958,13 @@ class SenderController {
 
         void abortWorkersImmediately(Object error) {
           sessionAborted = true;
-          firstWorkerError ??= error;
+          final Object effectiveError =
+              (!_isCancelled &&
+                      controlAbortError != null &&
+                      error.toString() == 'Transfer Cancelled')
+                  ? controlAbortError!
+                  : error;
+          firstWorkerError ??= effectiveError;
           fireLocalAbortListeners();
           for (final waiter in localReverseDataWaiters.toList()) {
             if (!waiter.isCompleted) {
@@ -1053,7 +1078,7 @@ class SenderController {
               }
 
               if (isWorkerAborted()) {
-                throw firstWorkerError ?? "Transfer Cancelled";
+                throw firstWorkerError ?? activeAbortError();
               }
 
               workerSocket.add(buildV2EofFrame());
@@ -1105,11 +1130,14 @@ class SenderController {
           }
           throw firstWorkerError!;
         }
+        if (isTransferAborted()) {
+          throw activeAbortError();
+        }
       } else {
         // Legacy v1 single-socket raw payload pump
         int bytesBuffered = 0;
         for (final f in fileList) {
-          if (isTransferAborted()) throw "Transfer Cancelled";
+          if (isTransferAborted()) throw activeAbortError();
           final File fileToRead = File(f["absPath"] as String);
           final int fileSize = f["size"] as int;
           if (fileSize == 0) {
@@ -1121,7 +1149,7 @@ class SenderController {
           if (fileSize <= 64 * 1024) {
             try {
               final bytes = await fileToRead.readAsBytes();
-              if (isTransferAborted()) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw activeAbortError();
               if (bytes.length != fileSize) {
                 throw "File '${p.basename(f["absPath"] as String)}' changed on disk during transfer.";
               }
@@ -1138,9 +1166,14 @@ class SenderController {
               }
               reportBytesSent(bytes.length, p.basename(f["path"] as String));
             } catch (e) {
-              if (isTransferAborted()) throw "Transfer Cancelled";
-              if (e is SocketException ||
-                  e.toString().contains("reset by peer")) {
+              if (isTransferAborted()) throw activeAbortError();
+              if (e is SocketException) {
+                if (isSocketPeerReset(e)) {
+                  throw "Receiver disconnected during transfer.";
+                }
+                rethrow;
+              }
+              if (e.toString().contains("reset by peer")) {
                 throw "Receiver disconnected during transfer.";
               }
               rethrow;
@@ -1148,7 +1181,7 @@ class SenderController {
           } else {
             final reader = fileToRead.openRead();
             await for (final chunk in reader) {
-              if (isTransferAborted()) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw activeAbortError();
               bytesSentForFile += chunk.length;
               if (bytesSentForFile > fileSize) {
                 throw "File '${p.basename(f["absPath"] as String)}' grew on disk during transfer.";
@@ -1164,15 +1197,20 @@ class SenderController {
                   bytesBuffered = 0;
                 }
               } catch (e) {
-                if (isTransferAborted()) throw "Transfer Cancelled";
-                if (e is SocketException ||
-                    e.toString().contains("reset by peer")) {
+                if (isTransferAborted()) throw activeAbortError();
+                if (e is SocketException) {
+                  if (isSocketPeerReset(e)) {
+                    throw "Receiver disconnected during transfer.";
+                  }
+                  rethrow;
+                }
+                if (e.toString().contains("reset by peer")) {
                   throw "Receiver disconnected during transfer.";
                 }
                 rethrow;
               }
 
-              if (isTransferAborted()) throw "Transfer Cancelled";
+              if (isTransferAborted()) throw activeAbortError();
               reportBytesSent(chunk.length, p.basename(f["path"] as String));
             }
             if (bytesSentForFile != fileSize) {
@@ -1186,6 +1224,9 @@ class SenderController {
         );
       }
 
+      if (isTransferAborted()) {
+        throw activeAbortError();
+      }
       stopwatch.stop();
       final double finalMB = totalSizeBytes / 1024 / 1024;
       final double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
@@ -1419,6 +1460,7 @@ class SenderController {
     required Completer<void> doneCompleter,
     Socket? controlSocket,
     Object? disconnectError,
+    void Function(Object error)? onControlAbort,
   }) {
     if (transferSeq != _activeTransferSeq) {
       try {
@@ -1447,6 +1489,7 @@ class SenderController {
     }
     final Object abortErr =
         isHardNetworkFailure ? disconnectError : "Receiver disconnected.";
+    onControlAbort?.call(abortErr);
     _abortInflightTransport(
       abortErr,
       transferSeq: transferSeq,

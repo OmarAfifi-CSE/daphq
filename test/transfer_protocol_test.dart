@@ -3890,5 +3890,169 @@ void main() {
         );
       },
     );
+
+    test(
+      'E2E R2 Refutation: Router LAN TLS receive never binds plaintext dataPort, skips resolveDirectFrequency, and reports activeTransferIsPrivateDirect=false',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_lan_sec_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final txId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'tx')),
+        ).loadOrCreate();
+        final rxId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'rx')),
+        ).loadOrCreate();
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+        final srcFile = File(p.join(root.path, 'lan_strict_tls.bin'))
+          ..writeAsBytesSync(
+            Uint8List.fromList(List<int>.generate(2 * 1024 * 1024, (i) => i & 0xFF)),
+          );
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        final done = Completer<void>();
+        bool resolveDirectFreqCalled = false;
+        int? senderObservedFreq;
+        bool? observedPrivateDirectDuringReceive;
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'LanRx',
+            port: 0,
+            tlsContext: rxId.createServerContext(),
+            localIdentity: rxId,
+            directFrequencyProvider: () => 5200,
+            resolveDirectFrequency: () async {
+              resolveDirectFreqCalled = true;
+              return 5200;
+            },
+            // Explicitly not on active Direct subnet (simulates Router LAN peer during unrelated hosted AP).
+            isPrivateDirectLinkForPeer: (_) => false,
+            freeBytesProvider: () async => 2 * 1024 * 1024 * 1024,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            onUpdate: (m) {
+              if (m.phase == TransferPhase.receiving) {
+                observedPrivateDirectDuringReceive ??=
+                    receiver.activeTransferIsPrivateDirect;
+              }
+              if (m.phase == TransferPhase.done && !done.isCompleted) {
+                done.complete();
+              }
+            },
+            onRequestAuthV2: (req) async => req.isIdentityVerified,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        try {
+          await SenderController().sendData(
+            paths: [srcFile.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'LanRx',
+            senderDeviceName: 'LanTx',
+            useTls: true,
+            expectedPeerFingerprint: rxId.certFingerprint,
+            localIdentity: txId,
+            parallelStreams: 4,
+            onPeerReportedFrequency: (f) => senderObservedFreq = f,
+            onUpdate: (_) {},
+          );
+          await done.future.timeout(const Duration(seconds: 10));
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+
+        expect(resolveDirectFreqCalled, isFalse);
+        expect(senderObservedFreq, isNull);
+        expect(observedPrivateDirectDuringReceive, isFalse);
+        expect(
+          File(p.join(recvDir.path, 'lan_strict_tls.bin')).readAsBytesSync(),
+          equals(srcFile.readAsBytesSync()),
+        );
+      },
+    );
+
+    test(
+      'E2E R2 Refutation: ReceiverController.stop() during final-ACK inline window aborts cleanly with zero lingering pendingFinalAck',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_ack_stop_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'AckRx',
+            port: 0,
+            freeBytesProvider: () async => 1024 * 1024 * 1024,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            onUpdate: (_) {},
+            onRequestAuthV2: (_) async => true,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        final client = await Socket.connect('127.0.0.1', port);
+        addTearDown(() {
+          try {
+            client.destroy();
+          } catch (_) {}
+        });
+        // Send a 1-byte v1 transfer and deliberately hold the client socket open
+        // (never reading/closing after READY) so _sendFinalAckAndClose enters its inline wait.
+        final payload = Uint8List.fromList([0x42]);
+        client.write(
+          '${jsonEncode({
+            'fileName': 'tiny.bin',
+            'senderDeviceName': 'SlowReader',
+            'totalSize': 1,
+            'files': [
+              {'path': 'tiny.bin', 'size': 1},
+            ],
+          })}\n',
+        );
+        await client.flush();
+        final reader = BufferedSocketReader(client);
+        final ready = await reader.readJsonHeader(
+          maxHeaderBytes: 64 * 1024,
+          timeout: const Duration(seconds: 5),
+        );
+        expect(ready?.header['s'], 'r');
+        client.add(payload);
+        await client.flush();
+
+        // Wait briefly so receiver finalizes and enters _sendFinalAckAndClose's 150ms inline window,
+        // then call stop() mid-window.
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        receiver.stop();
+        await stopped.future.timeout(const Duration(seconds: 5));
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+
+        // Must NOT have spawned an orphaned 2.5s linger after stop()!
+        expect(receiver.hasPendingFinalAck, isFalse);
+        await reader.cancel();
+      },
+    );
   });
 }
