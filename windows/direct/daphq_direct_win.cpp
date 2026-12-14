@@ -1574,12 +1574,16 @@ DaphqDirectHostInfo daphq_direct_start_host(
           for (int i = 0;
                i < 16 &&
                !ctx->aborted.load() &&
+               ctx->session_generation.load() == my_gen &&
                tethering.TetheringOperationalState() ==
                    TetheringOperationalState::InTransition;
                ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
           }
-          if (ctx->aborted.load()) return info;
+          if (ctx->aborted.load() ||
+              ctx->session_generation.load() != my_gen) {
+            return info;
+          }
         }
         tethering_for_restore = tethering;
         restore_orig_ssid = orig_ssid;

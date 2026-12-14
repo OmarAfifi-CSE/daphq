@@ -1431,7 +1431,10 @@ class DirectFabricHandler(
                                 failStageOnce()
                                 return
                             }
-                            lohsFreqMhz = if (freq5 > 0) freq5 else freq2
+                            // Preserve 0 (unknown 5GHz channel) on DBS dual-entry APs where
+                            // 5GHz band is present with channel 0 so emitReadyAndFinish does
+                            // not misread the companion 2.4GHz entry as 5GHz-unsupported.
+                            lohsFreqMhz = if (freq5 > 0) freq5 else if (hasPure5) 0 else freq2
                         }
                     } else {
                         @Suppress("DEPRECATION")
