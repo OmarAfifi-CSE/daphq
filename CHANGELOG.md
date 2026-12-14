@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [3.1.0] (`3.1.0+11`)
 
-Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, upgrades Trusted Devices management & everyday-user onboarding, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **167 passing tests**.
+Major security, reliability, and UX polish release over `v3.0.0`: eliminates transfer race conditions and large-folder cancel freezes, prioritizes deterministic Windows 5GHz Mobile Hotspot hosting with automatic fallbacks, enforces strict TLS 1.3 security on shared Wi-Fi networks, preserves exact shared filenames and empty folder trees, upgrades Trusted Devices management & everyday-user onboarding, hardens Android 16 & Windows native Direct Wi-Fi lifecycles, adds 1-tap retry and live route visibility, and expands automated coverage to **180 passing tests**.
 
 ### Added
 
@@ -50,12 +50,16 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
   * Refined user-facing copy across `README.md` and the website (`docs/index.html`, `docs/js/main.js`) to remove technical jargon and match launch-ready automatic discovery/receiving.
 * **Website & Toolchain Upgrades:**
   * Updated official website links across the app, documentation, and metadata to **`https://daphq.omar-afifi.com/`**.
-  * Upgraded dependencies and platform tooling to **Flutter 3.50 / Dart `^3.14.0`**, **Gradle 9.5.0 / AGP 9.3.1 / Kotlin 2.4.20**, `material_ui ^1.13.0`, `window_manager ^0.7.2`, `file_picker ^13.6.1`, `permission_handler ^13.1.1`, `flutter_foreground_task ^11.0.3`, `package_info_plus ^10.2.2`, `device_info_plus ^13.3.0`, and `flutter_markdown_plus ^1.1.0`.
+  * Upgraded dependencies and platform tooling to **Flutter 3.50 / Dart `^3.14.0`**, **Gradle 9.5.0 / AGP 9.3.1 / Kotlin 2.4.20**, `material_ui ^1.13.0`, `window_manager ^0.7.2`, `file_picker ^13.6.3`, `permission_handler ^13.1.1`, `flutter_foreground_task ^11.0.3`, `package_info_plus ^10.2.2`, `device_info_plus ^13.3.0`, and `flutter_markdown_plus ^1.1.0`.
+* **Deterministic Windows 5GHz Direct Priority & Codebase Cleanup (`SmartLinkEvaluator`, `TransferCubit`, `DirectFabricHandler.kt`, `lib/`):**
+  * Restored **Windows 5GHz Mobile Hotspot** as the primary Direct host for Android ↔ Windows transfers when Windows supports 5GHz SoftAP (delivering stable 5GHz 80MHz speeds and eliminating foreign-SSID Bitdefender warnings on Windows while keeping outbound-from-Windows TCP and one-time deterministic-PSK reconnects), with automatic zero-flash failover to Android 5GHz hosting (including reverse-connect `direct5gUnsupported` fallback without redundant BLE stalls), explicit `senderCanHost5g` signaling over LAN/BLE, and Android 16 `SoftApConfiguration` bitmask band checks.
+  * Removed legacy `"Ready & Waiting"` strings and unused constants/helpers across controllers, services, fabric, and UI widgets; consolidated shared formatting, file-opening, ECDSA proof, socket-connect, and responsive layout helpers.
 
 ### Fixed
 
-* **Transfer State & Concurrency Races (`SenderController`, `ReceiverController`, `TransferCubit`):**
-  * Eliminated pre-send and post-completion error flashes, isolated rapid Cancel + Retry sessions in `SenderController` so unwinding sessions never tear down or hang subsequent transfers, rejected incoming transfers with `BUSY` while sending (`isBusyProvider`), and preserved cancelled-receive history entries when `cancelReceiving()` clears active state synchronously.
+* **Transfer State, Cancel ANR & Concurrency Races (`SenderController`, `ReceiverController`, `TransferCubit`, `TransferProgressView`):**
+  * Eliminated pre-send and post-completion error flashes, hid `0.0 MB/s` outside active byte-transfer phases, kept hosted Direct Wi-Fi sessions alive in the background until the sender reads the final `{"s":"d"}` ACK (`waitForPendingFinalAck` + `BufferedSocketReader.closedFuture`), isolated rapid Cancel + Retry sessions in `SenderController` so unwinding sessions never tear down or hang subsequent transfers, rejected incoming transfers with `BUSY` while sending (`isBusyProvider`), and preserved cancelled-receive history entries when `cancelReceiving()` clears active state synchronously.
+  * Fixed mid-transfer v2 cancellation racing into a fake `"Finishing up..."` (`100%`) state by making `_V2ReceiveSession.abort()` idempotent and synchronous-first, eliminated Android UI-thread ANR freezes on multi-thousand-file folders by cleaning only touched `.daphq-partial` targets asynchronously, and added bounded flush timeouts + instant abort listeners + control-channel `REJECTED` grace window + `suppressUnhandledSocketDone` in `SenderController` so Windows never hangs on a stalled/crashed peer or leaks unhandled `Socket.done` errors.
   * Unified `SmartLinkEvaluator.resolveUseReverseConnect` across initial planning and bidirectional same-OS host fallbacks (`Android ↔ Android`, `Windows ↔ Windows`), and stopped `_waitForHostedClientIp` from selecting unrelated pre-existing hotspot clients before the real peer joins.
 * **Windows & Android Native Stability (`daphq_direct_win.cpp`, `NativeShareHandler.kt`, `NativeFolderHandler.kt`, `picked_directory_resolver.dart`):**
   * Serialized Windows `start_host` / `stop_session` operations (`session_op_mu`) without blocking WinRT teardown inside `handle_mu`, and honored `allow24GhzFallback` on Windows Direct hosting.
@@ -66,8 +70,8 @@ Major security, reliability, and UX polish release over `v3.0.0`: eliminates tra
 * **First-Run Empty Trust Store & Windows MSVC C4190 (`TrustedDevicesService`, `TransferCubit`, `daphq_direct_win.cpp`):**
   * Fixed `Unsupported operation: Cannot modify an unmodifiable list` in `TrustedDevicesService.listTrustedDevices()` before any trusted device store exists on disk, and refreshed `lastSeen` / `displayName` after verified successful outgoing transfers too.
   * Moved `DeriveStableDirectPsk` out of the `extern "C"` linkage block into the anonymous C++ namespace in `windows/direct/daphq_direct_win.cpp`, resolving MSVC `warning C4190`.
-* **Automated Regression Coverage (`test/` — 167 passing tests):**
-  * Expanded the suite from **118 to 167 automated tests** covering TLS pinning, Direct `dataToken` rejection, Trusted Devices live/stale key cleanup & same-name key replacement, empty trust-store safety, `HistoryDialog` 300-entry rapid scroll stability, `InfoDialog` onboarding copy, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
+* **Automated Regression Coverage (`test/` — 180 passing tests):**
+  * Expanded the suite from **118 to 180 automated tests** covering TLS pinning, Direct `dataToken` rejection, Windows 5GHz priority & bidirectional `direct5gUnsupported` failovers, background final-ACK Direct teardown, 1000-file v2 double-cancel safety, stalled-flush timeouts, real multi-stream 4-worker E2E folder/cancel/reverse-connect stress suites, Trusted Devices live/stale key cleanup & same-name key replacement, empty trust-store safety, `HistoryDialog` 300-entry rapid scroll stability, `InfoDialog` onboarding copy, `SenderController` cancel+retry isolation, same-OS bidirectional Direct flips, Windows BLE/teardown guards, SAF resolution, and responsive UI/click-path regressions.
 
 ---
 
