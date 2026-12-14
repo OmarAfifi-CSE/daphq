@@ -651,7 +651,14 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                                     ),
                                   ),
                                 )
-                              : const SizedBox.shrink()),
+                              : _buildTerminalActionButtons(
+                                  context,
+                                  state: state,
+                                  isDesktop: isDesktop,
+                                  scale: scale,
+                                  isDone: false,
+                                  isFailed: false,
+                                )),
                 ],
               ),
             ),
