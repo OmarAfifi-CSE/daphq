@@ -246,11 +246,16 @@ class _FakeReceiverController extends ReceiverController {
   bool cancelActiveCalled = false;
   String? cancelActiveReason;
   bool? fakeIsActiveTransferCancelled;
+  bool? fakeActiveTransferIsPrivateDirect;
   Future<void> Function()? onWaitForPendingRejection;
 
   @override
   bool get isActiveTransferCancelled =>
       fakeIsActiveTransferCancelled ?? super.isActiveTransferCancelled;
+
+  @override
+  bool? get activeTransferIsPrivateDirect =>
+      fakeActiveTransferIsPrivateDirect ?? super.activeTransferIsPrivateDirect;
   Future<void> Function()? onWaitForPendingFinalAck;
   List<String>? sharedEventOrderLog;
 
@@ -4999,5 +5004,137 @@ void main() {
       ),
       isTrue,
     );
+  });
+
+  test('HIGH R3 Refutation: cancelSending does NOT tear down active hosted Direct AP while AuthDialog is open', () async {
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-AUTH',
+      psk: 'secret123456',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'Omar-PC');
+    await cubit.startReceiver();
+
+    final handler = fakeReceiver.capturedDirectControl!;
+    expect(
+      (await handler(
+        const DirectControlRequest(
+          requestId: 'req-auth-live',
+          senderIp: '192.168.1.50',
+          senderPeerId: 'android-auth',
+          senderDeviceName: 'OnePlus',
+          action: 'startHostAndWait',
+          port: 62004,
+          useReverseConnect: false,
+          isIdentityVerified: true,
+        ),
+      ))['ok'],
+      isTrue,
+    );
+    fakeBridge.stopDirectCalled = false;
+
+    // Incoming transfer opens AuthDialog on the hosted AP.
+    final authFuture = fakeReceiver.capturedAuthV2!(
+      const TransferAuthRequest(
+        senderIp: '192.168.137.55',
+        senderDeviceName: 'OnePlus',
+        fileCount: 1,
+        totalSizeMB: 10.0,
+        isIdentityVerified: true,
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(cubit.state.authRequest, isNotNull);
+
+    // cancelSending() must NOT call stopDirectSession() while hosted AP has an open AuthDialog!
+    cubit.cancelSending();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(fakeBridge.stopDirectCalled, isFalse);
+
+    cubit.resolveAuth(false);
+    expect(await authFuture, isFalse);
+  });
+
+  test('MEDIUM R3 Refutation: Router LAN receive completion during unrelated hosted AP neither stamps Direct badge nor tears down hosted AP', () async {
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-HOST-A',
+      psk: 'secret123456',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+
+    final cubit = buildCubit();
+    addTearDown(cubit.close);
+    cubit.setReceiveFolder(tempDir.path, saveToPrefs: false);
+    await cubit.initializeFabric(deviceName: 'Omar-PC');
+    await cubit.startReceiver();
+
+    // Peer A requests hosted Direct AP.
+    final handler = fakeReceiver.capturedDirectControl!;
+    expect(
+      (await handler(
+        const DirectControlRequest(
+          requestId: 'req-host-a',
+          senderIp: '192.168.1.50',
+          senderPeerId: 'peer-a',
+          senderDeviceName: 'PhoneA',
+          action: 'startHostAndWait',
+          port: 62004,
+          useReverseConnect: false,
+          isIdentityVerified: true,
+        ),
+      ))['ok'],
+      isTrue,
+    );
+    fakeBridge.stopDirectCalled = false;
+
+    // Peer B completes a Router LAN receive (activeTransferIsPrivateDirect == false).
+    fakeReceiver.fakeActiveTransferIsPrivateDirect = false;
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Receiving files...',
+        fileName: 'lan_doc.pdf',
+        totalSize: 2.0,
+        transferred: 1.0,
+        progress: 0.5,
+        phase: TransferPhase.receiving,
+      ),
+    );
+    fakeReceiver.capturedOnUpdate!(
+      TransferModel(
+        status: 'Transfer Complete!',
+        fileName: 'lan_doc.pdf',
+        totalSize: 2.0,
+        transferred: 2.0,
+        progress: 1.0,
+        phase: TransferPhase.done,
+      ),
+    );
+    // Simulate _handleTransferSession finally resetting _activeTransferIsPrivateDirect to null
+    // synchronously right after calling onUpdate(done), before _receiverUpdateChain drains.
+    fakeReceiver.fakeActiveTransferIsPrivateDirect = null;
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+
+    // Must NOT stamp Direct badge onto Peer B's LAN transfer and must NOT stop Peer A's AP!
+    expect(cubit.state.model.phase, TransferPhase.done);
+    expect(cubit.state.model.routeLabel, isNull);
+    expect(fakeBridge.stopDirectCalled, isFalse);
   });
 }

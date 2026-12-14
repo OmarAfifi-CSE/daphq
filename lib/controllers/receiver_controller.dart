@@ -762,7 +762,11 @@ class ReceiverController {
       final DateTime connectDeadline =
           DateTime.now().add(const Duration(seconds: 8));
       for (int attempt = 0; attempt < maxConnectAttempts; attempt++) {
-        if (isAbortedNow() || (isBusyProvider?.call() ?? false)) {
+        if (isAbortedNow()) {
+          return;
+        }
+        if (isBusyProvider?.call() ?? false) {
+          bailedBecauseBusy = true;
           return;
         }
         try {
@@ -785,10 +789,13 @@ class ReceiverController {
         } on TlsException {
           rethrow;
         } on SocketException {
+          if (isBusyProvider?.call() ?? false) {
+            bailedBecauseBusy = true;
+            return;
+          }
           if (attempt + 1 >= maxConnectAttempts ||
               DateTime.now().isAfter(connectDeadline) ||
-              isAbortedNow() ||
-              (isBusyProvider?.call() ?? false)) {
+              isAbortedNow()) {
             rethrow;
           }
           await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -910,7 +917,16 @@ class ReceiverController {
           controlSocket?.destroy();
         } catch (_) {}
       }
-      if (!bailedBecauseBusy && !abortedLocally && !(isAborted?.call() ?? false)) {
+      final bool concurrentTransferActive =
+          !ownsActiveSlot &&
+          (_hasActiveTransfer ||
+              _activeClient != null ||
+              _activeSink != null ||
+              (isBusyProvider?.call() ?? false));
+      if (!bailedBecauseBusy &&
+          !concurrentTransferActive &&
+          !abortedLocally &&
+          !(isAborted?.call() ?? false)) {
         onDone?.call();
       }
     }
@@ -1706,6 +1722,11 @@ class ReceiverController {
           ),
         );
 
+        if (!_isCancelled &&
+            !_isActiveTransferCancelled &&
+            v2Session.firstWorkerError is SocketException) {
+          throw v2Session.firstWorkerError!;
+        }
         if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
           throw _activeTransferCancelReason ??
               _cancelReason ??

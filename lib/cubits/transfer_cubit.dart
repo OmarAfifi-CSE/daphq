@@ -1306,6 +1306,28 @@ class TransferCubit extends Cubit<TransferState> {
         _activeHostedDirectSession &&
         _hostedDirectSessionEpoch == sessionEpoch;
 
+    Future<void> retireOrStopEpoch() async {
+      if (!isEpochActive()) return;
+      if (_isDirectTransferActive) {
+        // Outgoing Direct P2P already owns the native Wi-Fi bridge — only retire
+        // stale hosted epoch metadata without calling stopDirectSession().
+        _hostedDirectWatchdogTimer?.cancel();
+        _hostedDirectWatchdogTimer = null;
+        final pendingAbort = _hostedDirectAbortCompleter;
+        _hostedDirectAbortCompleter = null;
+        if (pendingAbort != null && !pendingAbort.isCompleted) {
+          pendingAbort.complete();
+        }
+        _hostedDirectSessionEpoch++;
+        _activeHostedDirectSession = false;
+        _activeHostedDirectOwnerPeerId = null;
+        _activeHostedDirectOwnerFp = null;
+        _activeDirectSubnetPrefix = null;
+        return;
+      }
+      await _stopHostedDirectSession();
+    }
+
     try {
       final clientIp = await _waitForHostedClientIp(
         isAborted: () => !isEpochActive(),
@@ -1318,17 +1340,13 @@ class TransferCubit extends Cubit<TransferState> {
           state.receiveFolder == null ||
           state.isTransferring ||
           _isPreparingSend) {
-        if (isEpochActive()) {
-          await _stopHostedDirectSession();
-        }
+        await retireOrStopEpoch();
         return;
       }
       final identity = _localIdentity ?? await _identityService.loadOrCreate();
       _localIdentity = identity;
       if (!isEpochActive() || state.isTransferring || _isPreparingSend) {
-        if (isEpochActive()) {
-          await _stopHostedDirectSession();
-        }
+        await retireOrStopEpoch();
         return;
       }
       await _receiver.acceptReverseTransfer(
@@ -1367,17 +1385,16 @@ class TransferCubit extends Cubit<TransferState> {
         },
       );
     } catch (_) {
-      if (isEpochActive()) {
-        await _stopHostedDirectSession();
-      }
+      await retireOrStopEpoch();
     } finally {
       // If acceptReverseTransfer bailed early (e.g. BUSY) without calling onDone,
-      // ensure the hosted AP for this exact epoch does not stay stranded.
+      // ensure the hosted AP for this exact epoch does not stay stranded (without
+      // tearing down a newly started outgoing Direct P2P transfer).
       if (isEpochActive() &&
           !state.isReceivingActive &&
           state.authRequest == null &&
           !_receiver.hasPendingFinalAck) {
-        await _stopHostedDirectSession();
+        await retireOrStopEpoch();
       }
     }
   }
@@ -2156,12 +2173,14 @@ class TransferCubit extends Cubit<TransferState> {
       final bool authDeclinedOrEndedHosted =
           !isBusy &&
           _activeHostedDirectSession &&
+          receiverIsDirect != false &&
           state.authRequest == null &&
           (phase == TransferPhase.cancelled ||
               phase == TransferPhase.failed ||
               phase == TransferPhase.done ||
               model.status == 'Transfer Rejected');
-      if (finishedActiveReceive || authDeclinedOrEndedHosted) {
+      if ((finishedActiveReceive && receiverIsDirect != false) ||
+          authDeclinedOrEndedHosted) {
         _scheduleHostedDirectStopAfterWait(
           waitFn: phase == TransferPhase.done
               ? _receiver.waitForPendingFinalAck
@@ -2182,7 +2201,9 @@ class TransferCubit extends Cubit<TransferState> {
         }
         final bool? liveReceiverIsDirect =
             _receiver.activeTransferIsPrivateDirect;
-        final String? activeDirectLabel = liveReceiverIsDirect == false
+        final bool isExplicitNonDirect =
+            receiverIsDirect == false || liveReceiverIsDirect == false;
+        final String? activeDirectLabel = isExplicitNonDirect
             ? null
             : ((liveReceiverIsDirect == true ||
                     _activeHostedDirectSession ||
@@ -2891,6 +2912,11 @@ class TransferCubit extends Cubit<TransferState> {
 
       if (plan.strategy == LinkExecutionStrategy.lanTriggeredDirectP2p ||
           plan.strategy == LinkExecutionStrategy.bleTriggeredDirectP2p) {
+        if (_activeHostedDirectSession &&
+            !state.isReceivingActive &&
+            state.authRequest == null) {
+          await _stopHostedDirectSession();
+        }
         await _awaitPendingDirectStop();
         if (mySendToken != _sendSessionToken || isClosed) return;
         directSessionStarted = true;
@@ -2965,10 +2991,10 @@ class TransferCubit extends Cubit<TransferState> {
           // for Router Wi-Fi recovery if needed, and transparently fall back to LAN TLS.
           final bool peerReportedJoinFailed = _activeDirectJoinFailed;
           _resetActiveDirectSendState();
-          if (_activeHostedDirectSession &&
-              !state.isReceivingActive &&
-              state.authRequest == null) {
-            await _stopHostedDirectSession();
+          if (_activeHostedDirectSession) {
+            if (!state.isReceivingActive && state.authRequest == null) {
+              await _stopHostedDirectSession();
+            }
           } else {
             await _stopDirectSessionSerialized();
           }
@@ -3165,7 +3191,9 @@ class TransferCubit extends Cubit<TransferState> {
         await _syncTransferIsolation(sending: false);
         if (directSessionStarted) {
           if (_activeHostedDirectSession) {
-            await _stopHostedDirectSession();
+            if (!state.isReceivingActive && state.authRequest == null) {
+              await _stopHostedDirectSession();
+            }
           } else {
             await _stopDirectSessionSerialized();
           }
@@ -4020,10 +4048,10 @@ class TransferCubit extends Cubit<TransferState> {
     _sender.cancel(reason: reason);
     _clearPendingHostReady(failError: reason ?? "Transfer Cancelled");
     _resetActiveDirectSendState(clearActiveFlag: true);
-    if (_activeHostedDirectSession &&
-        !state.isReceivingActive &&
-        state.authRequest == null) {
-      unawaited(_stopHostedDirectSession());
+    if (_activeHostedDirectSession) {
+      if (!state.isReceivingActive && state.authRequest == null) {
+        unawaited(_stopHostedDirectSession());
+      }
     } else {
       unawaited(_stopDirectSessionSerialized());
     }

@@ -1511,12 +1511,15 @@ DaphqDirectHostInfo daphq_direct_start_host(
       for (int i = 0;
            i < 16 &&
            !ctx->aborted.load() &&
+           ctx->session_generation.load() == my_gen &&
            tethering.TetheringOperationalState() ==
                TetheringOperationalState::InTransition;
            ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
       }
-      if (ctx->aborted.load()) return info;
+      if (ctx->aborted.load() || ctx->session_generation.load() != my_gen) {
+        return info;
+      }
 
       auto prev_cfg = tethering.GetCurrentAccessPointConfiguration();
       const auto orig_ssid = prev_cfg.Ssid();
@@ -1595,9 +1598,11 @@ DaphqDirectHostInfo daphq_direct_start_host(
       }
       auto start_res = tethering.StartTetheringAsync().get();
       if (start_res.Status() != TetheringOperationStatus::Success &&
-          !ctx->aborted.load()) {
+          !ctx->aborted.load() &&
+          ctx->session_generation.load() == my_gen) {
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
-        if (!ctx->aborted.load()) {
+        if (!ctx->aborted.load() &&
+            ctx->session_generation.load() == my_gen) {
           start_res = tethering.StartTetheringAsync().get();
         }
       }
