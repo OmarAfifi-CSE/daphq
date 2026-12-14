@@ -769,14 +769,13 @@ class _FabricControlStrip extends StatelessWidget {
     if (caps == null || !caps.wifiHardwarePresent) {
       return null;
     }
-    const Color warningAmber = Color(0xFFF59E0B);
     if (caps.missingWifiPermission) {
       return (
         icon: Icons.security_rounded,
         label: 'Grant Wi-Fi Permission',
         tooltip:
             'Tap to grant Nearby Wi-Fi permission for direct Wi-Fi transfers.',
-        accent: warningAmber,
+        accent: AppColors.warning,
         highlighted: true,
       );
     }
@@ -785,7 +784,7 @@ class _FabricControlStrip extends StatelessWidget {
         icon: Icons.wifi_off_rounded,
         label: 'Turn On Wi-Fi',
         tooltip: 'Wi-Fi is OFF. Turn Wi-Fi on for maximum direct speed.',
-        accent: warningAmber,
+        accent: AppColors.warning,
         highlighted: true,
       );
     }
@@ -794,7 +793,7 @@ class _FabricControlStrip extends StatelessWidget {
         icon: Icons.location_off_rounded,
         label: 'Turn On Location',
         tooltip: 'Location service is required for direct Wi-Fi discovery.',
-        accent: warningAmber,
+        accent: AppColors.warning,
         highlighted: true,
       );
     }

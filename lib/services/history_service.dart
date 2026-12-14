@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../core/file_utils.dart';
+
 class HistoryEntry {
   final String id;
   final String fileName;
@@ -43,8 +45,6 @@ class HistoryEntry {
         localPath: json['localPath'] as String?,
       );
 
-  String get formattedDate => formattedDateAt(DateTime.now());
-
   String formattedDateAt(DateTime now, {DateTime? yesterday}) {
     final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
     final difference = now.difference(date);
@@ -66,13 +66,7 @@ class HistoryEntry {
     }
   }
 
-  String get formattedSize {
-    if (fileSizeMB >= 1024) {
-      return "${(fileSizeMB / 1024).toStringAsFixed(2)} GB";
-    } else {
-      return "${fileSizeMB.toStringAsFixed(1)} MB";
-    }
-  }
+  String get formattedSize => FileUtils.formatSizeMB(fileSizeMB);
 }
 
 class HistoryEntryInput {
@@ -134,11 +128,7 @@ class HistoryService {
     final tmpFile = File('${file.path}.tmp');
     final encoded = jsonEncode(entries.map((e) => e.toJson()).toList());
     await tmpFile.writeAsString(encoded, flush: false);
-    if (await file.exists()) {
-      await tmpFile.rename(file.path);
-    } else {
-      await tmpFile.rename(file.path);
-    }
+    await tmpFile.rename(file.path);
   }
 
   /// Load all history entries

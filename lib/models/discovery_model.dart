@@ -19,15 +19,6 @@ class DiscoveryModel {
     this.caps,
   });
 
-  Map<String, dynamic> toJson() => {
-        'name': name,
-        'ip': ip,
-        if (peerId != null) 'peerId': peerId,
-        if (certFingerprint != null) 'fp': certFingerprint,
-        'port': port,
-        if (caps != null) 'caps': caps!.toFlagsByte(),
-      };
-
   factory DiscoveryModel.fromJson(Map<String, dynamic> json, String sourceIp) {
     final rawPeerId = json['peerId'] as String?;
     final rawFp = json['fp'] as String?;

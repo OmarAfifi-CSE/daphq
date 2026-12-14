@@ -6,18 +6,15 @@ import '../../../core/responsive_utils.dart';
 class DaphqCard extends StatelessWidget {
   final Widget child;
   final bool isDesktop;
-  final Color? glowColor;
 
   const DaphqCard({
     super.key,
     required this.child,
     this.isDesktop = false,
-    this.glowColor,
   });
 
   @override
   Widget build(BuildContext context) {
-    final glow = glowColor ?? AppColors.primary;
     final double scale = isDesktop ? context.desktopScale : 1.0;
 
     return RepaintBoundary(
@@ -28,7 +25,7 @@ class DaphqCard extends StatelessWidget {
           ),
           boxShadow: [
             BoxShadow(
-              color: glow.withAlpha(18),
+              color: AppColors.primary.withAlpha(18),
               blurRadius: 5,
               offset: const Offset(0, 2),
             ),

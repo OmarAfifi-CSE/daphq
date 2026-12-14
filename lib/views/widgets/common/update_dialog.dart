@@ -627,213 +627,115 @@ class _UpdateDialogState extends State<UpdateDialog> {
                       ],
                     )
                   else
-                    !widget.isDesktop
-                        ? Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: TextButton(
-                                      onPressed: () =>
-                                          Navigator.of(context).pop(),
-                                      style: TextButton.styleFrom(
-                                        padding: EdgeInsets.symmetric(
-                                          vertical: 10.rh(widget.isDesktop),
-                                        ),
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            10.rr(widget.isDesktop),
-                                          ),
-                                        ),
-                                      ),
-                                      child: Text(
-                                        'Later',
-                                        style: TextStyle(
-                                          color: AppColors.textMuted,
-                                          fontSize: 13.0.rx(widget.isDesktop),
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  SizedBox(width: 12.rw(widget.isDesktop)),
-                                  Expanded(
-                                    flex: 2,
-                                    child: Material(
-                                      color: Colors.transparent,
-                                      child: InkWell(
-                                        borderRadius: BorderRadius.circular(
-                                          10.rr(widget.isDesktop),
-                                        ),
-                                        onTap: _downloadAndInstall,
-                                        child: Container(
-                                          padding: EdgeInsets.symmetric(
-                                            vertical: 10.rh(widget.isDesktop),
-                                          ),
-                                          decoration: BoxDecoration(
-                                            gradient: const LinearGradient(
-                                              colors: [
-                                                AppColors.primary,
-                                                AppColors.primaryLight,
-                                              ],
-                                            ),
-                                            borderRadius: BorderRadius.circular(
-                                              10.rr(widget.isDesktop),
-                                            ),
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: AppColors.primary
-                                                    .withAlpha(60),
-                                                blurRadius: 10,
-                                                offset: const Offset(0, 4),
-                                              ),
-                                            ],
-                                          ),
-                                          child: Center(
-                                            child: Text(
-                                              _errorMessage.isNotEmpty
-                                                  ? 'Retry'
-                                                  : 'Update Now',
-                                              style: TextStyle(
-                                                color: Colors.white,
-                                                fontWeight: FontWeight.w700,
-                                                fontSize: 13.0.rx(
-                                                  widget.isDesktop,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              if (_errorMessage.isNotEmpty) ...[
-                                SizedBox(height: 12.rh(widget.isDesktop)),
-                                TextButton.icon(
-                                  onPressed: _launchUpdateUrlFallback,
-                                  icon: Icon(
-                                    Icons.open_in_browser,
-                                    size: 16.rx(widget.isDesktop),
-                                    color: AppColors.primaryLight,
-                                  ),
-                                  label: Text(
-                                    'Download from Website',
-                                    style: TextStyle(
-                                      color: AppColors.primaryLight,
-                                      fontSize: 13.rx(widget.isDesktop),
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          )
-                        : Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.end,
-                                children: [
-                                  TextButton(
-                                    onPressed: () =>
-                                        Navigator.of(context).pop(),
-                                    style: TextButton.styleFrom(
-                                      padding: EdgeInsets.symmetric(
-                                        horizontal: 16.rw(widget.isDesktop),
-                                        vertical: 10.rh(widget.isDesktop),
-                                      ),
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(
-                                          10.rr(widget.isDesktop),
-                                        ),
-                                      ),
-                                    ),
-                                    child: Text(
-                                      'Later',
-                                      style: TextStyle(
-                                        color: AppColors.textMuted,
-                                        fontSize: 13.0.rx(widget.isDesktop),
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                  SizedBox(width: 12.rw(widget.isDesktop)),
-                                  Material(
-                                    color: Colors.transparent,
-                                    child: InkWell(
-                                      borderRadius: BorderRadius.circular(
-                                        10.rr(widget.isDesktop),
-                                      ),
-                                      onTap: _downloadAndInstall,
-                                      child: Container(
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: 20.rw(widget.isDesktop),
-                                          vertical: 10.rh(widget.isDesktop),
-                                        ),
-                                        decoration: BoxDecoration(
-                                          gradient: const LinearGradient(
-                                            colors: [
-                                              AppColors.primary,
-                                              AppColors.primaryLight,
-                                            ],
-                                          ),
-                                          borderRadius: BorderRadius.circular(
-                                            10.rr(widget.isDesktop),
-                                          ),
-                                          boxShadow: [
-                                            BoxShadow(
-                                              color: AppColors.primary
-                                                  .withAlpha(60),
-                                              blurRadius: 10,
-                                              offset: const Offset(0, 4),
-                                            ),
-                                          ],
-                                        ),
-                                        child: Text(
-                                          _errorMessage.isNotEmpty
-                                              ? 'Retry'
-                                              : 'Update Now',
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontWeight: FontWeight.w700,
-                                            fontSize: 13.0.rx(widget.isDesktop),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              if (_errorMessage.isNotEmpty) ...[
-                                SizedBox(height: 12.rh(widget.isDesktop)),
-                                TextButton.icon(
-                                  onPressed: _launchUpdateUrlFallback,
-                                  icon: Icon(
-                                    Icons.open_in_browser,
-                                    size: 16.rx(widget.isDesktop),
-                                    color: AppColors.primaryLight,
-                                  ),
-                                  label: Text(
-                                    'Download from Website',
-                                    style: TextStyle(
-                                      color: AppColors.primaryLight,
-                                      fontSize: 13.rx(widget.isDesktop),
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
+                    _buildIdleActions(),
                 ],
               ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildIdleActions() {
+    final bool isDesktop = widget.isDesktop;
+    final Widget laterButton = TextButton(
+      onPressed: () => Navigator.of(context).pop(),
+      style: TextButton.styleFrom(
+        padding: EdgeInsets.symmetric(
+          horizontal: isDesktop ? 16.rw(isDesktop) : 0,
+          vertical: 10.rh(isDesktop),
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10.rr(isDesktop)),
+        ),
+      ),
+      child: Text(
+        'Later',
+        style: TextStyle(
+          color: AppColors.textMuted,
+          fontSize: 13.0.rx(isDesktop),
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+
+    final Widget primaryLabel = Text(
+      _errorMessage.isNotEmpty ? 'Retry' : 'Update Now',
+      style: TextStyle(
+        color: Colors.white,
+        fontWeight: FontWeight.w700,
+        fontSize: 13.0.rx(isDesktop),
+      ),
+    );
+
+    final Widget updateButton = Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10.rr(isDesktop)),
+        onTap: _downloadAndInstall,
+        child: Container(
+          padding: EdgeInsets.symmetric(
+            horizontal: isDesktop ? 20.rw(isDesktop) : 0,
+            vertical: 10.rh(isDesktop),
+          ),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              colors: [AppColors.primary, AppColors.primaryLight],
+            ),
+            borderRadius: BorderRadius.circular(10.rr(isDesktop)),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.primary.withAlpha(60),
+                blurRadius: 10,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: isDesktop ? primaryLabel : Center(child: primaryLabel),
+        ),
+      ),
+    );
+
+    return Column(
+      crossAxisAlignment:
+          isDesktop ? CrossAxisAlignment.end : CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment:
+              isDesktop ? MainAxisAlignment.end : MainAxisAlignment.start,
+          children: isDesktop
+              ? [
+                  laterButton,
+                  SizedBox(width: 12.rw(isDesktop)),
+                  updateButton,
+                ]
+              : [
+                  Expanded(child: laterButton),
+                  SizedBox(width: 12.rw(isDesktop)),
+                  Expanded(flex: 2, child: updateButton),
+                ],
+        ),
+        if (_errorMessage.isNotEmpty) ...[
+          SizedBox(height: 12.rh(isDesktop)),
+          TextButton.icon(
+            onPressed: _launchUpdateUrlFallback,
+            icon: Icon(
+              Icons.open_in_browser,
+              size: 16.rx(isDesktop),
+              color: AppColors.primaryLight,
+            ),
+            label: Text(
+              'Download from Website',
+              style: TextStyle(
+                color: AppColors.primaryLight,
+                fontSize: 13.rx(isDesktop),
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

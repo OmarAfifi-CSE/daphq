@@ -29,14 +29,6 @@ class PeerRegistry {
     return list;
   }
 
-  void setTrustedPeerIds(Iterable<String> peerIds) {
-    _trustedPeerIds
-      ..clear()
-      ..addAll(peerIds.map((id) => id.trim().toLowerCase()));
-    _trustedFingerprints.clear();
-    _recomputeTrustFlags();
-  }
-
   void setTrustedPeers(Map<String, String> peerFingerprints) {
     _trustedPeerIds.clear();
     _trustedFingerprints.clear();
@@ -309,13 +301,6 @@ class PeerRegistry {
   UnifiedPeer? getByPeerId(String peerId) =>
       _peers[peerId.trim().toLowerCase()];
 
-  UnifiedPeer? getByIp(String ip) {
-    for (final p in _peers.values) {
-      if (p.lanIp == ip) return p;
-    }
-    return null;
-  }
-
   bool pruneExpired({
     Duration lanTtl = const Duration(seconds: 7),
     Duration bleTtl = const Duration(seconds: 10),
@@ -353,12 +338,6 @@ class PeerRegistry {
     return changed;
   }
 
-  void removeByIp(String ip) {
-    final before = _peers.length;
-    _peers.removeWhere((_, p) => p.lanIp == ip);
-    if (_peers.length != before) _emit();
-  }
-
   /// Clears only the LAN reachability of peers matching [ip], keeping BLE discovery active.
   void detachLanIp(String ip) {
     var changed = false;
@@ -376,18 +355,6 @@ class PeerRegistry {
       changed = true;
     }
     if (changed) _emit();
-  }
-
-  void removeByPeerId(String peerId) {
-    if (_peers.remove(peerId.trim().toLowerCase()) != null) {
-      _emit();
-    }
-  }
-
-  void clear() {
-    if (_peers.isEmpty) return;
-    _peers.clear();
-    _emit();
   }
 
   void _emit() {

@@ -20,21 +20,11 @@ class AppColors {
   /// Elevated surface (slightly brighter than card).
   static const Color surfaceElevated = Color(0xFF1E1E38);
 
-  /// Info card background and border.
-  static Color infoBg = Colors.blueAccent.withAlpha(20);
-  static Color infoBorder = Colors.blueAccent.withAlpha(40);
-
   /// Primary action color — Blue
   static const Color primary = Colors.blueAccent;
 
   /// Primary light
   static const Color primaryLight = Color(0xFF64B5F6);
-
-  /// Primary glow — for shadows/bloom effects
-  static const Color primaryGlow = Colors.blueAccent;
-
-  /// Shimmer color — for loading/scanning effects
-  static const Color shimmer = Color(0xFF90CAF9);
 
   /// Semantic colors
   static const Color success = Color(0xFF34D399);

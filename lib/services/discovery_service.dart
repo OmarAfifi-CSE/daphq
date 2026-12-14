@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import '../models/discovery_model.dart';
 import '../fabric/peer_models.dart';
+import '../fabric/smart_link_evaluator.dart';
 import '../core/app_constants.dart';
 
 enum ServiceStatus { idle, discovering, recovering, failed, noConnection }
@@ -356,32 +357,11 @@ class DiscoveryService {
     return RegExp(r'(^|[^a-z0-9])wg\d*($|[^a-z0-9])').hasMatch(name);
   }
 
-  static bool isHotspotOrDirectIp(String? ip) {
-    if (ip == null || ip.isEmpty) return false;
-    return ip.startsWith('192.168.137.') ||
-        ip.startsWith('192.168.49.') ||
-        ip.startsWith('192.168.43.');
-  }
+  static bool isHotspotOrDirectIp(String? ip) =>
+      SmartLinkEvaluator.isPrivateDirectLinkIp(ip);
 
   static bool isHotspotOrDirectAddress(InternetAddress addr) {
     return isHotspotOrDirectIp(addr.address);
-  }
-
-  static Future<String?> findActiveLocalHotspotIp() async {
-    try {
-      final interfaces = await NetworkInterface.list(
-        includeLoopback: false,
-        type: InternetAddressType.IPv4,
-      );
-      for (final iface in interfaces) {
-        for (final addr in iface.addresses) {
-          if (isHotspotOrDirectAddress(addr)) {
-            return addr.address;
-          }
-        }
-      }
-    } catch (_) {}
-    return null;
   }
 
   static bool isUsableAddress(InternetAddress addr) {
@@ -400,38 +380,6 @@ class DiscoveryService {
       }
       return iface.addresses.any(isUsableAddress);
     });
-  }
-
-  static Future<String?> findBestLocalLanIp({String? preferSameSubnetAs}) async {
-    try {
-      final interfaces = await NetworkInterface.list(
-        includeLoopback: false,
-        type: InternetAddressType.IPv4,
-      );
-      String? targetPrefix;
-      if (preferSameSubnetAs != null && preferSameSubnetAs.isNotEmpty) {
-        final parts = preferSameSubnetAs.split('.');
-        if (parts.length == 4) {
-          targetPrefix = '${parts[0]}.${parts[1]}.${parts[2]}.';
-        }
-      }
-      String? firstUsable;
-      for (final iface in interfaces) {
-        if (isVirtualInterfaceName(iface.name) &&
-            !iface.addresses.any(isHotspotOrDirectAddress)) {
-          continue;
-        }
-        for (final addr in iface.addresses) {
-          if (!isUsableAddress(addr)) continue;
-          if (targetPrefix != null && addr.address.startsWith(targetPrefix)) {
-            return addr.address;
-          }
-          firstUsable ??= addr.address;
-        }
-      }
-      return firstUsable;
-    } catch (_) {}
-    return null;
   }
 
   static Future<bool> hasActiveLocalNetwork() async {

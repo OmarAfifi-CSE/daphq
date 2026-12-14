@@ -327,22 +327,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                 switchOutCurve:
                                                     Curves.easeInOutCubic,
                                                 child: viewState.showProgressView
-                                                    ? _animatedStagger(
+                                                    ? _animatedEntry(
                                                         key: const ValueKey(
                                                           'progress_view',
                                                         ),
-                                                        index: 0,
                                                         child:
                                                             TransferProgressView(
                                                               isDesktop:
                                                                   isDesktopOS,
                                                             ),
                                                       )
-                                                    : _animatedStagger(
+                                                    : _animatedEntry(
                                                         key: const ValueKey(
                                                           'unified_dashboard',
                                                         ),
-                                                        index: 0,
                                                         child: UnifiedDashboard(
                                                           isDesktop:
                                                               isDesktopOS,
@@ -674,9 +672,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _animatedStagger({
+  Widget _animatedEntry({
     Key? key,
-    required int index,
     required Widget child,
   }) {
     return TweenAnimationBuilder<double>(
@@ -685,15 +682,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       duration: const Duration(milliseconds: 500),
       curve: Curves.easeOutCubic,
       builder: (context, value, child) {
-        final double delay = index * 0.15;
-        final double adjustedValue = ((value - delay) / (1 - delay)).clamp(
-          0.0,
-          1.0,
-        );
         return Opacity(
-          opacity: adjustedValue,
+          opacity: value,
           child: Transform.translate(
-            offset: Offset(0, 20 * (1 - adjustedValue)),
+            offset: Offset(0, 20 * (1 - value)),
             child: child,
           ),
         );

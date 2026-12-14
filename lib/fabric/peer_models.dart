@@ -156,8 +156,6 @@ class UnifiedPeer {
     return PeerTransportKind.lanOnly;
   }
 
-  String get displayTarget => lanIp ?? bleAddress ?? peerId;
-
   DiscoveryModel toDiscoveryModel() {
     return DiscoveryModel(
       name: name,

@@ -61,7 +61,7 @@ class CustomSnackBar {
     }
   }
 
-  static void hide([BuildContext? context]) {
+  static void hide() {
     _dataNotifier.value = null;
   }
 }

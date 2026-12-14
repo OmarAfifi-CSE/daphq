@@ -61,38 +61,15 @@ class _UnifiedAddButtonState extends State<UnifiedAddButton> {
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
-                _buildMobileItem(
-                  context,
-                  1,
-                  Icons.insert_drive_file_outlined,
-                  "All Files",
-                  "Browse any file",
-                  cubit,
-                ),
-                _buildMobileItem(
-                  context,
-                  2,
-                  Icons.folder_outlined,
-                  "Folders",
-                  "Select full directories",
-                  cubit,
-                ),
-                _buildMobileItem(
-                  context,
-                  3,
-                  Icons.image_outlined,
-                  "Images",
-                  "Gallery photos",
-                  cubit,
-                ),
-                _buildMobileItem(
-                  context,
-                  4,
-                  Icons.movie_outlined,
-                  "Videos",
-                  "Camera recordings",
-                  cubit,
-                ),
+                for (final opt in _pickerOptions)
+                  _buildMobileItem(
+                    context,
+                    opt.value,
+                    opt.icon,
+                    opt.label,
+                    opt.subtitle,
+                    cubit,
+                  ),
               ],
             ),
           ),
@@ -188,38 +165,15 @@ class _UnifiedAddButtonState extends State<UnifiedAddButton> {
             ),
             onSelected: (value) => _handleSelection(value, cubit),
             itemBuilder: (context) => [
-              _buildDesktopItem(
-                1,
-                Icons.insert_drive_file_outlined,
-                "All Files",
-                "Browse any file",
-                isDesktop,
-                scale,
-              ),
-              _buildDesktopItem(
-                2,
-                Icons.folder_outlined,
-                "Folders",
-                "Select full directories",
-                isDesktop,
-                scale,
-              ),
-              _buildDesktopItem(
-                3,
-                Icons.image_outlined,
-                "Images",
-                "Gallery photos",
-                isDesktop,
-                scale,
-              ),
-              _buildDesktopItem(
-                4,
-                Icons.movie_outlined,
-                "Videos",
-                "Camera recordings",
-                isDesktop,
-                scale,
-              ),
+              for (final opt in _pickerOptions)
+                _buildDesktopItem(
+                  opt.value,
+                  opt.icon,
+                  opt.label,
+                  opt.subtitle,
+                  isDesktop,
+                  scale,
+                ),
             ],
             child: AnimatedPressButton(
               isDesktop: isDesktop,
@@ -290,6 +244,34 @@ class _UnifiedAddButtonState extends State<UnifiedAddButton> {
       ],
     );
   }
+
+  static const List<({int value, IconData icon, String label, String subtitle})>
+      _pickerOptions = [
+    (
+      value: 1,
+      icon: Icons.insert_drive_file_outlined,
+      label: "All Files",
+      subtitle: "Browse any file",
+    ),
+    (
+      value: 2,
+      icon: Icons.folder_outlined,
+      label: "Folders",
+      subtitle: "Select full directories",
+    ),
+    (
+      value: 3,
+      icon: Icons.image_outlined,
+      label: "Images",
+      subtitle: "Gallery photos",
+    ),
+    (
+      value: 4,
+      icon: Icons.movie_outlined,
+      label: "Videos",
+      subtitle: "Camera recordings",
+    ),
+  ];
 
   PopupMenuItem<int> _buildDesktopItem(
     int value,

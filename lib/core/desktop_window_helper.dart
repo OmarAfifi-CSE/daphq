@@ -20,7 +20,7 @@ class DesktopWindowHelper {
   /// Resolves the app's native desktop [Window], caching the first resolved
   /// handle so background/minimized restore calls still work on Windows when
   /// `GetActiveWindow()` returns null.
-  static Window? resolveWindow() {
+  static Window? _resolveWindow() {
     if (!_isDesktop) return null;
     try {
       final current = WindowManager.instance.getCurrent();
@@ -53,7 +53,7 @@ class DesktopWindowHelper {
     bool showImmediately = false,
   }) {
     if (!_isDesktop) return true;
-    final window = resolveWindow();
+    final window = _resolveWindow();
     if (window == null) return false;
 
     try {
@@ -114,7 +114,7 @@ class DesktopWindowHelper {
 
   /// Focuses the desktop window after native modal dialogs close (Inv-8).
   static Future<void> focus() async {
-    final window = resolveWindow();
+    final window = _resolveWindow();
     if (window == null) return;
     try {
       window.focus();
@@ -124,7 +124,7 @@ class DesktopWindowHelper {
   /// Restores (if minimized) and brings the desktop window to the foreground,
   /// using a brief always-on-top pulse to bypass Windows focus-stealing locks.
   static Future<void> bringToFront() async {
-    final window = resolveWindow();
+    final window = _resolveWindow();
     if (window == null) return;
     try {
       if (window.isMinimized) {

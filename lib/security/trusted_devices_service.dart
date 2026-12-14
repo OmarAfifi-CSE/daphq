@@ -354,10 +354,4 @@ class TrustedDevicesService {
       }
     });
   }
-
-  Future<void> clearAll() {
-    return _enqueue(() async {
-      await _writeUnlocked(const <TrustedDevice>[]);
-    });
-  }
 }

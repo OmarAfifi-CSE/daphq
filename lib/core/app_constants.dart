@@ -68,22 +68,7 @@ class AppConstants {
   static const double windowMinHeight = 600;
 
   // --- UI Strings ---
-  static const String receiverMode = 'Receiver Mode';
-  static const String senderMode = 'Sender Mode';
-  static const String nearbyDevices = 'Nearby Devices';
-  static const String searchingDevices = 'Searching for devices...';
-  static const String readyToReceive = 'Ready to Receive';
-  static const String noFolderSelected = 'No receive folder selected';
-  static const String saveToPrefix = 'Save to: ';
-  static const String stopReceiver = 'Stop Receiver';
-  static const String startReceiver = 'Start Receiver Server';
   static const String selectFolderFirst = 'Please select a receive folder first!';
-  
-  static String saveTo(String path) => '$saveToPrefix$path';
-
-  static const String sendFile = 'Send File';
-  static const String sendFolder = 'Send Folder';
-  static const String cancelTransfer = 'Cancel Transfer';
 
   // --- Dialog Strings ---
   static const String storagePermissionRequired = 'Storage access is required to send and receive files. Please enable it in Settings.';
@@ -102,10 +87,6 @@ class AppConstants {
   static const String infoStep3Title = 'Accept Once — or Trust Forever';
   static const String infoStep3Desc = 'Transfers stay private and ask before saving. Check "Trust this device" once so your own devices send instantly next time.';
   static const String gotIt = 'Got it';
-
-  // --- Layout Constants ---
-  static const double borderRadius = 15.0;
-  static const double cardPadding = 12.0;
 
   // --- Discovery Status ---
   static const String discoveryConflictTitle = 'Network discovery is blocked';

@@ -2,7 +2,6 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:path/path.dart' as p;
-import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../cubits/transfer_cubit.dart';
 import '../../../cubits/transfer_state.dart';
@@ -159,22 +158,7 @@ class _HistoryDialogState extends State<HistoryDialog> {
         targetPath = p.dirname(path);
       }
 
-      // Normalize path (very important on Windows to use backslashes instead of mixed forward slashes!)
-      targetPath = p.normalize(targetPath);
-      if (Platform.isWindows) {
-        targetPath = targetPath.replaceAll('/', '\\');
-      }
-
-      if (Platform.isWindows) {
-        await Process.run('explorer.exe', [targetPath]);
-      } else if (Platform.isMacOS) {
-        await Process.run('open', [targetPath]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [targetPath]);
-      } else if (Platform.isAndroid) {
-        const platform = MethodChannel('com.omarafifi.daphq/file_manager');
-        await platform.invokeMethod('openFolder', {'path': targetPath});
-      }
+      await FileUtils.openFolder(targetPath);
     } catch (_) {
       if (mounted) {
         CustomSnackBar.show(

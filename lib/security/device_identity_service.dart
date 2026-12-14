@@ -33,15 +33,6 @@ class DeviceIdentity {
     context.usePrivateKeyBytes(utf8.encode(privateKeyPem));
     return context;
   }
-
-  /// Derives a symmetric 4-digit Short Authentication String (SAS) code
-  /// guaranteed identical on both sides when given the two cert fingerprints.
-  String computeSasWith(String remoteFingerprint) {
-    return DeviceIdentityService.computeSasCode(
-      certFingerprint,
-      remoteFingerprint,
-    );
-  }
 }
 
 /// Manages generation, atomic persistence, and verification helpers for the
@@ -81,7 +72,7 @@ class DeviceIdentityService {
         final keyPem = await keyFile.readAsString();
         final derBytes = decodePemBody(certPem);
         if (derBytes.isNotEmpty && keyPem.contains('PRIVATE KEY')) {
-          final fingerprint = sha256.convert(derBytes).toString();
+          final fingerprint = fingerprintFromDerBytes(derBytes);
           final identity = DeviceIdentity(
             peerId: fingerprint.substring(0, 16),
             certFingerprint: fingerprint,
@@ -118,7 +109,7 @@ class DeviceIdentityService {
     await _atomicWrite(keyFile, keyPem);
 
     final derBytes = decodePemBody(certPem);
-    final fingerprint = sha256.convert(derBytes).toString();
+    final fingerprint = fingerprintFromDerBytes(derBytes);
     return DeviceIdentity(
       peerId: fingerprint.substring(0, 16),
       certFingerprint: fingerprint,
@@ -138,9 +129,9 @@ class DeviceIdentityService {
     return base64.decode(lines);
   }
 
-  /// Computes the SHA-256 hex digest of an [X509Certificate]'s DER bytes.
-  static String fingerprintOfCertificate(X509Certificate cert) {
-    return sha256.convert(cert.der).toString();
+  /// Computes the lowercase SHA-256 hex digest of raw certificate DER bytes.
+  static String fingerprintFromDerBytes(List<int> derBytes) {
+    return sha256.convert(derBytes).toString().toLowerCase();
   }
 
   /// Computes a symmetric, order-independent 4-digit SAS verification code
@@ -163,7 +154,7 @@ class DeviceIdentityService {
   }
 
   static String fingerprintFromCertificate(X509Certificate cert) {
-    return sha256.convert(cert.der).toString().toLowerCase();
+    return fingerprintFromDerBytes(cert.der);
   }
 
   static String buildAuthProofMessage({
@@ -206,7 +197,7 @@ class DeviceIdentityService {
       if (normFp.length != 64 || signatureB64.trim().isEmpty) return false;
 
       final certDer = CryptoUtils.getBytesFromPEMString(senderCertPem);
-      final actualFp = sha256.convert(certDer).toString().toLowerCase();
+      final actualFp = fingerprintFromDerBytes(certDer);
       if (actualFp != normFp) return false;
 
       final x509 = X509Utils.x509CertificateFromPem(senderCertPem);
@@ -226,6 +217,41 @@ class DeviceIdentityService {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Validates all required signed-peer proof fields and verifies the ECDSA
+  /// signature bound to [sessionOrRequestId] and [serverFpForProof].
+  static bool verifySignedPeerProof({
+    required String sessionOrRequestId,
+    required String? senderPeerId,
+    required String? senderFp,
+    required String? senderCertPem,
+    required String? senderProof,
+    required String? serverFpForProof,
+  }) {
+    if (sessionOrRequestId.isEmpty ||
+        senderPeerId == null ||
+        senderPeerId.isEmpty ||
+        senderFp == null ||
+        senderFp.length != 64 ||
+        senderCertPem == null ||
+        senderProof == null ||
+        serverFpForProof == null ||
+        serverFpForProof.isEmpty) {
+      return false;
+    }
+    final String msg = buildAuthProofMessage(
+      sessionId: sessionOrRequestId,
+      senderPeerId: senderPeerId,
+      senderFingerprint: senderFp,
+      serverFingerprint: serverFpForProof,
+    );
+    return verifyAuthProof(
+      senderCertPem: senderCertPem,
+      expectedFingerprint: senderFp,
+      message: msg,
+      signatureB64: senderProof,
+    );
   }
 
   static Future<void> _atomicWrite(File target, String contents) async {

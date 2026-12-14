@@ -108,7 +108,6 @@ class _OrbitalRadarState extends State<OrbitalRadar>
       _sweepPainterScale = scale;
       _sweepPainter = RadarSweepPainter(
         rotation: _rotationController,
-        isScanning: true,
         color: AppColors.primary,
         scale: scale,
       );
@@ -605,9 +604,7 @@ class _OrbitalRadarState extends State<OrbitalRadar>
 }
 
 class RadarSweepPainter extends CustomPainter {
-  final double angle;
-  final Animation<double>? rotation;
-  final bool isScanning;
+  final Animation<double> rotation;
   final Color color;
   final double scale;
 
@@ -621,17 +618,14 @@ class RadarSweepPainter extends CustomPainter {
   Color? _cachedSweepColor;
 
   RadarSweepPainter({
-    this.angle = 0.0,
-    this.rotation,
-    required this.isScanning,
+    required this.rotation,
     required this.color,
     required this.scale,
   }) : super(repaint: rotation);
 
   @override
   void paint(Canvas canvas, Size size) {
-    final double activeAngle =
-        rotation != null ? rotation!.value * 2.0 * math.pi : angle;
+    final double activeAngle = rotation.value * 2.0 * math.pi;
     final center = Offset(size.width / 2, size.height / 2);
     final maxRadius = size.width / 2;
 
@@ -673,53 +667,49 @@ class RadarSweepPainter extends CustomPainter {
     }
 
     // Sweeping sector — cache SweepGradient shader and rotate canvas cleanly
-    if (isScanning) {
-      if (_cachedSweepRadius != r4 || _cachedSweepColor != color) {
-        _cachedSweepRadius = r4;
-        _cachedSweepColor = color;
-        final rect = Rect.fromCircle(center: Offset.zero, radius: r4);
-        _sweepPaint.shader = SweepGradient(
-          colors: [color.withAlpha(0), color.withAlpha(14)],
-          stops: const [0.75, 1.0],
-        ).createShader(rect);
-      }
+    if (_cachedSweepRadius != r4 || _cachedSweepColor != color) {
+      _cachedSweepRadius = r4;
+      _cachedSweepColor = color;
+      final rect = Rect.fromCircle(center: Offset.zero, radius: r4);
+      _sweepPaint.shader = SweepGradient(
+        colors: [color.withAlpha(0), color.withAlpha(14)],
+        stops: const [0.75, 1.0],
+      ).createShader(rect);
+    }
 
-      canvas.save();
-      canvas.translate(center.dx, center.dy);
-      canvas.rotate(activeAngle);
-      canvas.drawCircle(Offset.zero, r4, _sweepPaint);
-      canvas.restore();
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.rotate(activeAngle);
+    canvas.drawCircle(Offset.zero, r4, _sweepPaint);
+    canvas.restore();
 
-      // Leading edge line with glow
-      _sweepLinePaint.color = color.withAlpha(50);
+    // Leading edge line with glow
+    _sweepLinePaint.color = color.withAlpha(50);
 
-      final double endX = center.dx + r4 * math.cos(activeAngle);
-      final double endY = center.dy + r4 * math.sin(activeAngle);
-      canvas.drawLine(center, Offset(endX, endY), _sweepLinePaint);
+    final double endX = center.dx + r4 * math.cos(activeAngle);
+    final double endY = center.dy + r4 * math.sin(activeAngle);
+    canvas.drawLine(center, Offset(endX, endY), _sweepLinePaint);
 
-      // Particle trail behind sweep line (small dots fading out)
-      for (int i = 1; i <= 5; i++) {
-        final trailAngle = activeAngle - (i * 0.08);
-        final trailR = r4 * (0.3 + i * 0.13);
-        final trailAlpha = (30 - i * 5).clamp(0, 255);
-        _trailPaint.color = color.withAlpha(trailAlpha);
-        canvas.drawCircle(
-          Offset(
-            center.dx + trailR * math.cos(trailAngle),
-            center.dy + trailR * math.sin(trailAngle),
-          ),
-          1.2 * scale,
-          _trailPaint,
-        );
-      }
+    // Particle trail behind sweep line (small dots fading out)
+    for (int i = 1; i <= 5; i++) {
+      final trailAngle = activeAngle - (i * 0.08);
+      final trailR = r4 * (0.3 + i * 0.13);
+      final trailAlpha = (30 - i * 5).clamp(0, 255);
+      _trailPaint.color = color.withAlpha(trailAlpha);
+      canvas.drawCircle(
+        Offset(
+          center.dx + trailR * math.cos(trailAngle),
+          center.dy + trailR * math.sin(trailAngle),
+        ),
+        1.2 * scale,
+        _trailPaint,
+      );
     }
   }
 
   @override
   bool shouldRepaint(covariant RadarSweepPainter oldDelegate) {
-    return oldDelegate.angle != angle ||
-        oldDelegate.rotation != rotation ||
-        oldDelegate.isScanning != isScanning ||
+    return oldDelegate.rotation != rotation ||
         oldDelegate.color != color ||
         oldDelegate.scale != scale;
   }
