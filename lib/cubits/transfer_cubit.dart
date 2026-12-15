@@ -1476,6 +1476,18 @@ class TransferCubit extends Cubit<TransferState> {
     _syncDirectTransientSuppression();
   }
 
+  /// Tears down the active Direct Wi-Fi session while never disrupting an
+  /// active incoming receive or an open [AuthDialog] on a hosted AP.
+  Future<void> _stopDirectSessionPreservingActiveReceive() async {
+    if (_activeHostedDirectSession) {
+      if (!state.isReceivingActive && state.authRequest == null) {
+        await _stopHostedDirectSession();
+      }
+    } else {
+      await _stopDirectSessionSerialized();
+    }
+  }
+
   void _scheduleHostedDirectStopAfterWait({
     required Future<void> Function() waitFn,
   }) {
@@ -2992,13 +3004,7 @@ class TransferCubit extends Cubit<TransferState> {
           // for Router Wi-Fi recovery if needed, and transparently fall back to LAN TLS.
           final bool peerReportedJoinFailed = _activeDirectJoinFailed;
           _resetActiveDirectSendState();
-          if (_activeHostedDirectSession) {
-            if (!state.isReceivingActive && state.authRequest == null) {
-              await _stopHostedDirectSession();
-            }
-          } else {
-            await _stopDirectSessionSerialized();
-          }
+          await _stopDirectSessionPreservingActiveReceive();
           directSessionStarted = false;
           _isDirectTransferActive = false;
           _syncDirectTransientSuppression();
@@ -3191,13 +3197,7 @@ class TransferCubit extends Cubit<TransferState> {
         _resetActiveDirectSendState(clearActiveFlag: true);
         await _syncTransferIsolation(sending: false);
         if (directSessionStarted) {
-          if (_activeHostedDirectSession) {
-            if (!state.isReceivingActive && state.authRequest == null) {
-              await _stopHostedDirectSession();
-            }
-          } else {
-            await _stopDirectSessionSerialized();
-          }
+          await _stopDirectSessionPreservingActiveReceive();
         }
         _syncDirectTransientSuppression();
         _safeEmit(
@@ -4049,13 +4049,7 @@ class TransferCubit extends Cubit<TransferState> {
     _sender.cancel(reason: reason);
     _clearPendingHostReady(failError: reason ?? "Transfer Cancelled");
     _resetActiveDirectSendState(clearActiveFlag: true);
-    if (_activeHostedDirectSession) {
-      if (!state.isReceivingActive && state.authRequest == null) {
-        unawaited(_stopHostedDirectSession());
-      }
-    } else {
-      unawaited(_stopDirectSessionSerialized());
-    }
+    unawaited(_stopDirectSessionPreservingActiveReceive());
     discoveryService.setTransientStatusSuppressed(false);
     unawaited(_syncTransferIsolation(sending: false));
     final bool retryable =
