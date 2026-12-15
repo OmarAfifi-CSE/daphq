@@ -2202,7 +2202,8 @@ class TransferCubit extends Cubit<TransferState> {
         final bool? liveReceiverIsDirect =
             _receiver.activeTransferIsPrivateDirect;
         final bool isExplicitNonDirect =
-            receiverIsDirect == false || liveReceiverIsDirect == false;
+            receiverIsDirect == false ||
+            (receiverIsDirect == null && liveReceiverIsDirect == false);
         final String? activeDirectLabel = isExplicitNonDirect
             ? null
             : ((liveReceiverIsDirect == true ||
@@ -4083,6 +4084,7 @@ class TransferCubit extends Cubit<TransferState> {
 
   void cancelReceiving({String? reason}) {
     _receiveCancelGeneration++;
+    final bool? receiverIsDirect = _receiver.activeTransferIsPrivateDirect;
     if (state.isReceivingActive) {
       _pendingCancelledReceiveHistoryLog = true;
     }
@@ -4106,9 +4108,11 @@ class TransferCubit extends Cubit<TransferState> {
         ),
       ),
     );
-    _scheduleHostedDirectStopAfterWait(
-      waitFn: _receiver.waitForPendingRejection,
-    );
+    if (receiverIsDirect != false) {
+      _scheduleHostedDirectStopAfterWait(
+        waitFn: _receiver.waitForPendingRejection,
+      );
+    }
   }
 
   Future<void> openReceivedFolder() async {

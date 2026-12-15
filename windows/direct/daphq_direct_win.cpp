@@ -1705,6 +1705,9 @@ DaphqDirectHostInfo daphq_direct_start_host(
   }
 
   // 2. Fallback strategy: Wi-Fi Direct AdvertisementPublisher LegacySettings
+  if (ctx->aborted.load() || ctx->session_generation.load() != my_gen) {
+    return info;
+  }
   if (prefer_5ghz && !allow_24ghz_fallback) {
     return info;
   }
