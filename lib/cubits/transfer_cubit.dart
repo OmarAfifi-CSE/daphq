@@ -996,9 +996,7 @@ class TransferCubit extends Cubit<TransferState> {
       if (!event.useReverseConnect && !state.isReceiving) {
         await startReceiver();
       }
-      final String joinStatus = localPlatform == PeerPlatform.android
-          ? 'Tap "Connect" on the Wi-Fi prompt for ${event.peerName}...'
-          : 'Joining ${directRouteLabelForFrequency(event.frequencyMhz)} from ${event.peerName}...';
+      final String joinStatus = 'Connecting directly to ${event.peerName}...';
       _safeEmit(
         state.copyWith(
           isDirectLinkConnecting: true,
@@ -1072,6 +1070,12 @@ class TransferCubit extends Cubit<TransferState> {
           : (event.hostIp ?? '192.168.49.1');
       final identity = _localIdentity ?? await _identityService.loadOrCreate();
       _localIdentity = identity;
+      _safeEmit(
+        state.copyWith(
+          isDirectLinkConnecting: false,
+          clearDirectLinkStatus: true,
+        ),
+      );
 
       await _receiver.acceptReverseTransfer(
         senderIp: senderIp,
@@ -2229,6 +2233,13 @@ class TransferCubit extends Cubit<TransferState> {
         if (activeDirectLabel != null) {
           model.routeLabel = model.routeLabel ?? activeDirectLabel;
         }
+        final bool clearDirectSetup =
+            !isExplicitNonDirect &&
+            state.isDirectLinkConnecting &&
+            (isBusy ||
+                phase == TransferPhase.done ||
+                phase == TransferPhase.cancelled ||
+                phase == TransferPhase.failed);
         unawaited(_syncTransferIsolation(receiving: isBusy));
         emit(
           state.copyWith(
@@ -2236,6 +2247,8 @@ class TransferCubit extends Cubit<TransferState> {
             isReceivingActive: isBusy,
             isLastTransferIncoming: isBusy ? true : state.isLastTransferIncoming,
             showProgressView: isBusy ? true : state.showProgressView,
+            isDirectLinkConnecting: clearDirectSetup ? false : null,
+            clearDirectLinkStatus: clearDirectSetup,
           ),
         );
       }
@@ -3118,6 +3131,8 @@ class TransferCubit extends Cubit<TransferState> {
         _safeEmit(
           state.copyWith(
             isTransferring: false,
+            isDirectLinkConnecting: false,
+            clearDirectLinkStatus: true,
             canRetryLastSend: false,
             clearFeedback: true,
           ),
@@ -3183,6 +3198,8 @@ class TransferCubit extends Cubit<TransferState> {
         _safeEmit(
           state.copyWith(
             isTransferring: false,
+            isDirectLinkConnecting: false,
+            clearDirectLinkStatus: true,
             canRetryLastSend: retryable,
             errorMessage: terminalPhase == TransferPhase.failed &&
                     !state.showProgressView
@@ -3212,7 +3229,24 @@ class TransferCubit extends Cubit<TransferState> {
   }
 
   void _handleSenderModelUpdate(TransferModel model) {
-    if (!isClosed) emit(state.copyWith(model: model));
+    final bool clearDirectSetup =
+        state.isDirectLinkConnecting &&
+        (model.phase == TransferPhase.sending ||
+            model.phase == TransferPhase.finalizing ||
+            model.phase == TransferPhase.done ||
+            model.phase == TransferPhase.cancelled ||
+            model.phase == TransferPhase.failed ||
+            (model.phase == TransferPhase.waitingAuth &&
+                model.status.contains(' to accept')));
+    if (!isClosed) {
+      emit(
+        state.copyWith(
+          model: model,
+          isDirectLinkConnecting: clearDirectSetup ? false : null,
+          clearDirectLinkStatus: clearDirectSetup,
+        ),
+      );
+    }
     if (Platform.isAndroid && state.isTransferring) {
       final now = DateTime.now();
       final bool isSendingBusy = model.phase == TransferPhase.sending;
@@ -3397,9 +3431,7 @@ class TransferCubit extends Cubit<TransferState> {
       }
       _setActiveDirectFrequency(hostInfo.frequencyMhz);
 
-      final String waitingPeerStatus = peer.platform == PeerPlatform.android
-          ? 'Waiting for ${peer.name} to confirm Wi-Fi prompt...'
-          : 'Connecting directly to ${peer.name}...';
+      final String waitingPeerStatus = 'Connecting directly to ${peer.name}...';
       _safeEmit(
         state.copyWith(
           directLinkStatus: waitingPeerStatus,
@@ -3830,10 +3862,7 @@ class TransferCubit extends Cubit<TransferState> {
       onRemoteDirectSignaled?.call();
 
       _setActiveDirectFrequency(freqMhz);
-      final String clientConnectStatus =
-          localCaps.localPlatform == PeerPlatform.android
-              ? 'Tap "Connect" on the Wi-Fi prompt to link with ${peer.name}...'
-              : 'Connecting directly to ${peer.name}...';
+      final String clientConnectStatus = 'Connecting directly to ${peer.name}...';
       _safeEmit(
         state.copyWith(
           directLinkStatus: clientConnectStatus,
@@ -4090,6 +4119,8 @@ class TransferCubit extends Cubit<TransferState> {
     _safeEmit(
       state.copyWith(
         isReceivingActive: false,
+        isDirectLinkConnecting: false,
+        clearDirectLinkStatus: true,
         clearFeedback: true,
         clearAuthRequest: true,
         model: TransferModel(
@@ -4142,10 +4173,17 @@ class TransferCubit extends Cubit<TransferState> {
       }
     }
 
+    final bool canClearDirectBanner =
+        !state.isTransferring &&
+        !state.isReceivingActive &&
+        !_isHandlingIncomingDirect &&
+        !_isStartingHostedDirect;
     _safeEmit(
       state.copyWith(
         showProgressView: false,
         canRetryLastSend: false,
+        isDirectLinkConnecting: canClearDirectBanner ? false : null,
+        clearDirectLinkStatus: canClearDirectBanner,
       ),
     );
     _restoreIdleReceiverNotification();

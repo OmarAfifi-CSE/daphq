@@ -1309,6 +1309,43 @@ void main() {
         expect(find.text('Switching to Wi-Fi network...'), findsOneWidget);
         expect(find.text('Connecting...'), findsNothing);
 
+        // analyzeCount == 0 during Direct setup must NOT flash "Analyzing Files...".
+        cubit.pushState(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            isDirectLinkConnecting: true,
+            directLinkStatus: 'Connecting directly to Omar-PC...',
+            model: TransferModel(
+              status: 'Analyzing Files...',
+              analyzeCount: 0,
+              phase: TransferPhase.analyzing,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Connecting directly to Omar-PC...'), findsOneWidget);
+        expect(find.text('Analyzing Files...'), findsNothing);
+
+        // Real multi-file folder scan (analyzeCount > 0) shows live scan count.
+        cubit.pushState(
+          TransferState(
+            showProgressView: true,
+            isTransferring: true,
+            isDirectLinkConnecting: true,
+            directLinkStatus: 'Connecting directly to Omar-PC...',
+            model: TransferModel(
+              status: 'Analyzing...',
+              analyzeCount: 150,
+              phase: TransferPhase.analyzing,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Analyzing...'), findsOneWidget);
+
         // Once the receiver accept prompt arrives, show the peer accept status.
         cubit.pushState(
           TransferState(

@@ -226,7 +226,8 @@ class _TransferProgressViewState extends State<TransferProgressView> {
                           state.directLinkStatus!.trim().isNotEmpty &&
                           (model.phase == TransferPhase.idle ||
                               (model.phase == TransferPhase.analyzing &&
-                                  model.analyzeCount == null) ||
+                                  (model.analyzeCount == null ||
+                                      model.analyzeCount == 0)) ||
                               (model.phase == TransferPhase.waitingAuth &&
                                   !model.status.contains(' to accept')));
                       final String displayStatus = showDirectSetupStatus

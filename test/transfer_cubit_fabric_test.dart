@@ -116,10 +116,15 @@ class _FakeDirectNativeBridge extends DirectNativeBridge {
   @override
   Future<List<String>> getDirectHostClients() async => hostClientsToReturn;
 
+  Future<void> Function()? onStopDirectSession;
+
   @override
   Future<void> stopDirectSession() async {
     stopDirectCalled = true;
     sharedEventOrderLog?.add('stopDirectSession');
+    if (onStopDirectSession != null) {
+      await onStopDirectSession!();
+    }
   }
 
   @override
@@ -174,7 +179,7 @@ class _FakeSenderController extends SenderController {
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
-    Duration flushTimeout = const Duration(seconds: 25),
+    Duration flushTimeout = const Duration(seconds: 60),
   }) async {
     final idx = ++callCount;
     lastTargetIp = targetIp;
@@ -2974,7 +2979,7 @@ void main() {
     expect(errors, isEmpty);
   });
 
-  test('incoming joinHost failure sends fast joinFailed signal over LAN and shows Android Wi-Fi prompt guidance', () async {
+  test('incoming joinHost failure sends fast joinFailed signal over LAN and shows clean connecting status', () async {
     fakeBridge.capabilities = const LocalRadioCapabilities(
       hasWifi: true,
       hasBle: false,
@@ -3051,7 +3056,7 @@ void main() {
 
     expect(
       seenStatuses.any(
-        (s) => s.contains('Tap "Connect" on the Wi-Fi prompt for Omar-PC'),
+        (s) => s.contains('Connecting directly to Omar-PC'),
       ),
       isTrue,
     );
@@ -5136,5 +5141,133 @@ void main() {
     expect(cubit.state.model.phase, TransferPhase.done);
     expect(cubit.state.model.routeLabel, isNull);
     expect(fakeBridge.stopDirectCalled, isFalse);
+  });
+
+  test('Direct link connecting status clears immediately on accept/sending and never lingers after receiver cancel + dismiss while hotspot teardown is still pending', () async {
+    final sampleFile = File('${tempDir.path}/clean_status_flow.txt');
+    await sampleFile.writeAsString('clean-status-payload');
+
+    fakeBridge.capabilities = const LocalRadioCapabilities(
+      hasWifi: true,
+      hasBle: false,
+      canHostDirect5g: true,
+      localPlatform: PeerPlatform.windows,
+    );
+    fakeBridge.hostToReturn = const DirectHostInfo(
+      ssid: 'DIRECT-DQ-WIN5G',
+      psk: 'secret123456',
+      hostIp: '192.168.137.1',
+      frequencyMhz: 5200,
+    );
+    fakeBridge.hostClientsToReturn = const <String>[];
+    final stopGate = Completer<void>();
+    fakeBridge.onStopDirectSession = () => stopGate.future;
+
+    bool sawClearedOnAccept = false;
+    final statusTrace = <String>[];
+    fakeSender.onSendWithUpdate = (_, onUpdate) async {
+      onUpdate(
+        TransferModel(
+          status: 'Waiting for OnePlus to accept...',
+          fileName: 'clean_status_flow.txt',
+          phase: TransferPhase.waitingAuth,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      onUpdate(
+        TransferModel(
+          status: 'Transfer cancelled by OnePlus',
+          fileName: 'clean_status_flow.txt',
+          phase: TransferPhase.cancelled,
+        ),
+      );
+      throw const TransferSendException(
+        'Transfer cancelled by OnePlus',
+        TransferPhase.cancelled,
+      );
+    };
+
+    final cubit = buildCubit(
+      directControlSender: ({
+        required String host,
+        required int port,
+        required DeviceIdentity localIdentity,
+        required String localDeviceName,
+        required int localPort,
+        required String action,
+        String? ssid,
+        String? psk,
+        String? hostIp,
+        int? frequencyMhz,
+        bool reverseConnect = false,
+        String? reverseToken,
+        String? expectedPeerFingerprint,
+        Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
+        Duration connectTimeout = const Duration(seconds: 4),
+        Duration responseTimeout = const Duration(seconds: 22),
+      }) async {
+        if (action == 'joinHost') {
+          fakeBridge.hostClientsToReturn = const ['192.168.137.88'];
+          return <String, dynamic>{'ok': true, 'requestId': 'req-clean-ux'};
+        }
+        return <String, dynamic>{'ok': true};
+      },
+    );
+    addTearDown(() {
+      if (!stopGate.isCompleted) stopGate.complete();
+      return cubit.close();
+    });
+    await cubit.initializeFabric(deviceName: 'Omar-PC');
+
+    final sub = cubit.stream.listen((s) {
+      if (s.directLinkStatus != null) {
+        statusTrace.add(s.directLinkStatus!);
+      }
+      if (s.model.status.contains(' to accept') &&
+          !s.isDirectLinkConnecting &&
+          s.directLinkStatus == null) {
+        sawClearedOnAccept = true;
+      }
+    });
+    addTearDown(sub.cancel);
+
+    final peer = UnifiedPeer(
+      peerId: 'android-clean-ux',
+      name: 'OnePlus',
+      platform: PeerPlatform.android,
+      lanIp: '192.168.1.88',
+      port: 62004,
+      caps: const PeerCapabilities(
+        tlsSupported: true,
+        direct5gHostCapable: true,
+        directClientCapable: true,
+        multiStreamSupported: true,
+        platform: PeerPlatform.android,
+      ),
+      lastSeenLan: DateTime.now(),
+    );
+
+    final sendFuture = cubit.sendToPeer(peer, paths: [sampleFile.path]);
+    // Wait until catch emits cancelled and finally enters stopDirectSession (blocked on stopGate).
+    for (int i = 0; i < 60 && !fakeBridge.stopDirectCalled; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(fakeBridge.stopDirectCalled, isTrue);
+
+    // Must never show repetitive "Wi-Fi prompt" wording.
+    expect(statusTrace.any((s) => s.contains('Wi-Fi prompt')), isFalse);
+    expect(sawClearedOnAccept, isTrue);
+
+    // Even BEFORE stopDirectSession finishes, banner MUST already be cleared and stay cleared on Dismiss!
+    expect(cubit.state.isTransferring, isFalse);
+    expect(cubit.state.isDirectLinkConnecting, isFalse);
+    expect(cubit.state.directLinkStatus, isNull);
+    cubit.dismissProgress();
+    expect(cubit.state.showProgressView, isFalse);
+    expect(cubit.state.isDirectLinkConnecting, isFalse);
+    expect(cubit.state.directLinkStatus, isNull);
+
+    stopGate.complete();
+    await sendFuture;
   });
 }
