@@ -44,14 +44,24 @@ class AppConstants {
   /// without stalling real-time progress updates across parallel workers.
   static const int socketFlushThresholdBytes = 8 * 1024 * 1024;
 
+  /// Upper frame/file count buffered per worker before flushing, preventing
+  /// thousands of tiny files (e.g. `node_modules`) from piling up inside a
+  /// single 8 MB flush and starving TCP flow control / disk backpressure.
+  static const int socketFlushMaxFrames = 64;
+
   /// UI update interval during transfers (milliseconds).
   static const int speedUpdateIntervalMs = 500;
 
   /// Connection timeout when sender connects to receiver (seconds).
   static const int connectionTimeoutSeconds = 5;
 
-  /// Active transfer timeout for socket operations (seconds).
+  /// Active transfer timeout for handshake/control socket operations (seconds).
   static const int transferTimeoutSeconds = 15;
+
+  /// Mid-transfer payload read timeout (seconds), generous enough to survive
+  /// brief flash-storage GC or antivirus pauses on massive tiny-file trees
+  /// without falsely dropping live Direct Wi-Fi transfers.
+  static const int payloadChunkTimeoutSeconds = 45;
 
   /// Authorization response timeout (minutes).
   static const int authTimeoutMinutes = 1;

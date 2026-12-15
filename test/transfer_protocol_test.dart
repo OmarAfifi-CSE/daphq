@@ -4054,5 +4054,235 @@ void main() {
         await reader.cancel();
       },
     );
+
+    test(
+      'E2E 4-stream tiny-file node_modules stress: 1200 nested tiny files + mixed MB files transfer fast without timeout or partial leaks',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_tiny1200_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        final txId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'tx')),
+        ).loadOrCreate();
+        final rxId = await DeviceIdentityService(
+          directoryProvider: () async => Directory(p.join(root.path, 'rx')),
+        ).loadOrCreate();
+        final srcRoot = Directory(p.join(root.path, 'src', 'First-term'))
+          ..createSync(recursive: true);
+        final recvDir = Directory(p.join(root.path, 'recv'))..createSync();
+
+        // Create 40 nested package folders with 30 tiny JS/JSON files each (1200 tiny files)
+        // plus 2 multi-MB files to exercise both maxActiveFilePumps and 8MB chunking together.
+        const int pkgCount = 40;
+        const int filesPerPkg = 30;
+        for (int pkg = 0; pkg < pkgCount; pkg++) {
+          final pkgDir = Directory(
+            p.join(srcRoot.path, 'node_modules', 'pkg_$pkg', 'dist'),
+          )..createSync(recursive: true);
+          for (int f = 0; f < filesPerPkg; f++) {
+            final bytes = Uint8List.fromList(
+              List<int>.generate(
+                1024 + ((pkg * 31 + f * 17) % 3072),
+                (i) => (i + pkg + f) & 0xFF,
+              ),
+            );
+            File(p.join(pkgDir.path, 'mod_$f.min.js')).writeAsBytesSync(bytes);
+          }
+        }
+        final bigPayload = Uint8List.fromList(
+          List<int>.generate(2 * 1024 * 1024, (i) => (i * 13) & 0xFF),
+        );
+        File(p.join(srcRoot.path, 'bundle.bin')).writeAsBytesSync(bigPayload);
+
+        final receiver = ReceiverController();
+        final listening = Completer<int>();
+        final stopped = Completer<void>();
+        final done = Completer<void>();
+
+        unawaited(
+          receiver.startReceiver(
+            saveDirectory: recvDir.path,
+            deviceName: 'TinyRx',
+            port: 0,
+            tlsContext: rxId.createServerContext(),
+            localIdentity: rxId,
+            directFrequencyProvider: () => 5200,
+            isPrivateDirectLinkProvider: () => true,
+            freeBytesProvider: () async => 20 * 1024 * 1024 * 1024,
+            onListening: (boundPort) {
+              if (!listening.isCompleted) listening.complete(boundPort);
+            },
+            onUpdate: (m) {
+              if (m.phase == TransferPhase.done && !done.isCompleted) {
+                done.complete();
+              }
+            },
+            onRequestAuthV2: (req) async => req.isIdentityVerified,
+            onDone: () {
+              if (!stopped.isCompleted) stopped.complete();
+            },
+          ),
+        );
+
+        final port = await listening.future.timeout(const Duration(seconds: 5));
+        final sw = Stopwatch()..start();
+        try {
+          await SenderController().sendData(
+            paths: [srcRoot.path],
+            targetIp: '127.0.0.1',
+            port: port,
+            targetDeviceName: 'TinyRx',
+            senderDeviceName: 'TinyTx',
+            useTls: true,
+            expectedPeerFingerprint: rxId.certFingerprint,
+            localIdentity: txId,
+            parallelStreams: 4,
+            isPrivateDirectLinkProvider: () => true,
+            onUpdate: (_) {},
+          );
+          await done.future.timeout(const Duration(seconds: 20));
+          sw.stop();
+        } finally {
+          receiver.stop();
+          await stopped.future.timeout(const Duration(seconds: 5));
+        }
+
+        // Verify exact file count (1200 tiny JS files + 1 big bundle), content fidelity,
+        // and zero leftover .daphq-partial files.
+        final receivedFiles = Directory(p.join(recvDir.path, 'First-term'))
+            .listSync(recursive: true)
+            .whereType<File>()
+            .toList();
+        expect(receivedFiles.length, pkgCount * filesPerPkg + 1);
+        expect(
+          receivedFiles.where((f) => f.path.endsWith('.daphq-partial')),
+          isEmpty,
+        );
+        expect(
+          File(p.join(recvDir.path, 'First-term', 'bundle.bin')).readAsBytesSync(),
+          equals(bigPayload),
+        );
+        expect(
+          File(
+            p.join(
+              recvDir.path,
+              'First-term',
+              'node_modules',
+              'pkg_39',
+              'dist',
+              'mod_29.min.js',
+            ),
+          ).readAsBytesSync(),
+          equals(
+            File(
+              p.join(
+                srcRoot.path,
+                'node_modules',
+                'pkg_39',
+                'dist',
+                'mod_29.min.js',
+              ),
+            ).readAsBytesSync(),
+          ),
+        );
+      },
+    );
+
+    test(
+      'E2E v2 control-channel keepalive ({"s":"k"}) prevents false flushTimeout during slow receiver disk drain and completes cleanly',
+      () async {
+        final root = Directory.systemTemp.createTempSync('daphq_e2e_keepalive_');
+        addTearDown(() {
+          if (root.existsSync()) root.deleteSync(recursive: true);
+        });
+        // 16 MB payload so flushWithTimeout blocks while fake slow receiver pauses reading.
+        final srcFile = File(p.join(root.path, 'slow_disk.bin'))
+          ..writeAsBytesSync(
+            Uint8List.fromList(
+              List<int>.generate(16 * 1024 * 1024, (i) => i & 0xFF),
+            ),
+          );
+
+        final server = await ServerSocket.bind('127.0.0.1', 0);
+        addTearDown(server.close);
+        final workerSubs = <StreamSubscription<Uint8List>>[];
+        Timer? keepaliveTimer;
+        Socket? controlSock;
+        final workerSockets = <Socket>[];
+        int workersCompleted = 0;
+
+        server.listen((sock) async {
+          final reader = BufferedSocketReader(sock);
+          final hdr = await reader.readJsonHeader(
+            maxHeaderBytes: 64 * 1024,
+            timeout: const Duration(seconds: 5),
+          );
+          if (hdr == null) {
+            sock.destroy();
+            return;
+          }
+          if (hdr.header['role'] == 'data') {
+            workerSockets.add(sock);
+            // Deliberately hold the worker stream paused for 700ms (> 300ms flushTimeout!)
+            // simulating slow Android FUSE tiny-file draining while keepalives prove liveness.
+            await Future<void>.delayed(const Duration(milliseconds: 700));
+            // Drain all bytes cleanly until EOF frame/close.
+            while (await reader.moveNext(timeout: const Duration(seconds: 10))) {
+              // Consume payload
+            }
+            await reader.cancel();
+            workersCompleted++;
+            if (workersCompleted >= 2) {
+              keepaliveTimer?.cancel();
+              try {
+                controlSock?.write('${jsonEncode({'s': 'd'})}\n');
+                await controlSock?.flush();
+              } catch (_) {}
+            }
+            return;
+          }
+
+          controlSock = sock;
+          sock.write(
+            '${jsonEncode({'s': 'r', 'v': 2, 'streams': 2})}\n',
+          );
+          await sock.flush();
+          keepaliveTimer = Timer.periodic(
+            const Duration(milliseconds: 100),
+            (_) {
+              try {
+                sock.write('{"s":"k"}\n');
+              } catch (_) {}
+            },
+          );
+        });
+
+        try {
+          final updates = <TransferModel>[];
+          await SenderController().sendData(
+            paths: [srcFile.path],
+            targetIp: '127.0.0.1',
+            port: server.port,
+            targetDeviceName: 'SlowFusePhone',
+            senderDeviceName: 'WinTx',
+            useTls: false,
+            parallelStreams: 2,
+            flushTimeout: const Duration(milliseconds: 300),
+            onUpdate: updates.add,
+          );
+          expect(updates.last.phase, TransferPhase.done);
+        } finally {
+          keepaliveTimer?.cancel();
+          for (final sub in workerSubs) {
+            await sub.cancel();
+          }
+          for (final ws in workerSockets) {
+            ws.destroy();
+          }
+          controlSock?.destroy();
+        }
+      },
+    );
   });
 }

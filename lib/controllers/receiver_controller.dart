@@ -21,7 +21,10 @@ class _V2FileTarget {
   final int targetSize;
   final void Function(String path) onPartialCreated;
   final void Function(String path) onPartialFinalized;
+  final Future<void> Function(String dirPath) ensureParentDir;
   final void Function(int bytes)? onBytesWritten;
+  final void Function()? onPumpStarted;
+  final void Function()? onPumpFinished;
   final bool Function()? shouldFallbackOutOfOrder;
   final void Function(Object error)? onWriteError;
 
@@ -50,7 +53,10 @@ class _V2FileTarget {
     required this.targetSize,
     required this.onPartialCreated,
     required this.onPartialFinalized,
+    required this.ensureParentDir,
     this.onBytesWritten,
+    this.onPumpStarted,
+    this.onPumpFinished,
     this.shouldFallbackOutOfOrder,
     this.onWriteError,
   });
@@ -117,6 +123,7 @@ class _V2FileTarget {
   void _scheduleWritePump() {
     if (_isPumping || _aborted || _finalized) return;
     _isPumping = true;
+    onPumpStarted?.call();
     final completer = Completer<void>();
     _pumpCompleter = completer;
     unawaited(_drainWrites(completer));
@@ -134,7 +141,6 @@ class _V2FileTarget {
         if (batch == null) {
           if (allArrived && _coalescer.isEmpty && _writtenBytes == targetSize) {
             if (_raf != null) {
-              await _raf!.flush();
               await _raf!.close();
               _raf = null;
               if (_aborted) break;
@@ -148,10 +154,40 @@ class _V2FileTarget {
         }
 
         if (!_dirEnsured) {
-          await Directory(p.dirname(targetPath)).create(recursive: true);
+          await ensureParentDir(p.dirname(targetPath));
           _dirEnsured = true;
         }
         if (_aborted) break;
+
+        // Fast path for tiny files (<= 64 KB) whose complete payload is already
+        // in memory in one contiguous batch: write directly to targetPath
+        // without creating + renaming a .daphq-partial temp file (eliminates
+        // Android FUSE/MediaProvider rename overhead on huge node_modules trees
+        // while keeping atomic .daphq-partial -> rename for all files > 64 KB).
+        if (_raf == null &&
+            targetSize <= 64 * 1024 &&
+            batch.offset == 0 &&
+            batch.totalBytes == targetSize &&
+            _isAllBytesRecorded &&
+            _coalescer.isEmpty) {
+          final Uint8List fullBytes;
+          if (batch.parts.length == 1) {
+            fullBytes = batch.parts.first;
+          } else {
+            final builder = BytesBuilder(copy: false);
+            for (final part in batch.parts) {
+              builder.add(part);
+            }
+            fullBytes = builder.takeBytes();
+          }
+          await File(targetPath).writeAsBytes(fullBytes, flush: false);
+          _writtenBytes += batch.totalBytes;
+          _lastWriteCursor = batch.offset + batch.totalBytes;
+          _finalized = true;
+          onBytesWritten?.call(batch.totalBytes);
+          break;
+        }
+
         if (_raf == null) {
           _partialTouched = true;
           onPartialCreated(partialPath);
@@ -170,12 +206,30 @@ class _V2FileTarget {
         _writtenBytes += batch.totalBytes;
         _lastWriteCursor = batch.offset + batch.totalBytes;
         onBytesWritten?.call(batch.totalBytes);
+
+        // Finalize immediately in the same pass when all bytes have arrived,
+        // without calling RandomAccessFile.flush() (POSIX fsync) per file,
+        // which otherwise throttles multi-thousand tiny-file trees to <1 MB/s
+        // on Android flash storage. Atomic .daphq-partial -> rename is preserved.
+        if (_isAllBytesRecorded &&
+            _coalescer.isEmpty &&
+            _writtenBytes == targetSize &&
+            _raf != null) {
+          await _raf!.close();
+          _raf = null;
+          if (_aborted) break;
+          await File(partialPath).rename(targetPath);
+          _finalized = true;
+          onPartialFinalized(partialPath);
+          break;
+        }
       }
     } catch (e) {
       _writeError ??= e;
       onWriteError?.call(e);
     } finally {
       _isPumping = false;
+      onPumpFinished?.call();
       if (!completer.isCompleted) {
         completer.complete();
       }
@@ -239,7 +293,8 @@ class _V2FileTarget {
 }
 
 class _V2ReceiveSession {
-  static const int maxPendingWriteBytes = 32 * 1024 * 1024;
+  static const int maxPendingWriteBytes = 16 * 1024 * 1024;
+  static const int maxActiveFilePumps = 16;
   static const int outOfOrderFallbackBytes = 2 * 1024 * 1024;
 
   final String sessionId;
@@ -260,6 +315,8 @@ class _V2ReceiveSession {
   StreamSubscription<Socket>? fastDataSub;
   Future<void>? _abortFuture;
   int _pendingWriteBytes = 0;
+  int _activeFilePumps = 0;
+  int _progressTick = 0;
   int _completedWorkers = 0;
   int _connectedWorkers = 0;
   int receivedBytes = 0;
@@ -286,10 +343,21 @@ class _V2ReceiveSession {
     _allWorkersDone.future.catchError((_) {});
   }
 
+  bool get _hasWriteBudget =>
+      _pendingWriteBytes < maxPendingWriteBytes &&
+      _activeFilePumps < maxActiveFilePumps;
+
+  void _wakeBudgetWaitersIfReady() {
+    if (_hasWriteBudget && _budgetWaiters.isNotEmpty) {
+      for (final waiter in _budgetWaiters.toList()) {
+        if (!waiter.isCompleted) waiter.complete();
+      }
+      _budgetWaiters.clear();
+    }
+  }
+
   Future<void> _reserveWriteBudget(int deltaBytes) async {
-    while (!aborted &&
-        _firstWorkerError == null &&
-        _pendingWriteBytes >= maxPendingWriteBytes) {
+    while (!aborted && _firstWorkerError == null && !_hasWriteBudget) {
       final waiter = Completer<void>();
       _budgetWaiters.add(waiter);
       await waiter.future;
@@ -298,14 +366,26 @@ class _V2ReceiveSession {
     _pendingWriteBytes += deltaBytes;
   }
 
+  int get progressTick => _progressTick;
+
+  void recordProgressTick() {
+    _progressTick++;
+  }
+
   void releaseWriteBudget(int deltaBytes) {
     _pendingWriteBytes = (_pendingWriteBytes - deltaBytes).clamp(0, 1 << 30);
-    if (_pendingWriteBytes < maxPendingWriteBytes && _budgetWaiters.isNotEmpty) {
-      for (final waiter in _budgetWaiters.toList()) {
-        if (!waiter.isCompleted) waiter.complete();
-      }
-      _budgetWaiters.clear();
-    }
+    _progressTick++;
+    _wakeBudgetWaitersIfReady();
+  }
+
+  void onPumpStarted() {
+    _activeFilePumps++;
+  }
+
+  void onPumpFinished() {
+    _activeFilePumps = (_activeFilePumps - 1).clamp(0, 1 << 30);
+    _progressTick++;
+    _wakeBudgetWaitersIfReady();
   }
 
   Object? get firstWorkerError => _firstWorkerError;
@@ -361,9 +441,7 @@ class _V2ReceiveSession {
           _touchedTargets.add(target);
           target.validateAndRecordChunk(offset, payload.length);
           receivedBytes += payload.length;
-          if (!aborted &&
-              _firstWorkerError == null &&
-              _pendingWriteBytes < maxPendingWriteBytes) {
+          if (!aborted && _firstWorkerError == null && _hasWriteBudget) {
             _pendingWriteBytes += payload.length;
             target.enqueueValidatedChunk(offset, payload);
             onProgress(payload.length, p.basename(target.targetPath));
@@ -1425,6 +1503,28 @@ class ReceiverController {
             metadata["dataAuth"] == true) {
           readyDataToken = generateTransferSessionId();
         }
+        final Map<String, Future<void>> dirCreateFutures =
+            <String, Future<void>>{};
+        Future<void> ensureV2ParentDir(String dirPath) async {
+          if (createdDirs.contains(dirPath)) return;
+          final inFlight = dirCreateFutures[dirPath];
+          if (inFlight != null) {
+            await inFlight;
+            return;
+          }
+          final future = Directory(dirPath).create(recursive: true).then((_) {
+            createdDirs.add(dirPath);
+          });
+          dirCreateFutures[dirPath] = future;
+          try {
+            await future;
+          } finally {
+            if (identical(dirCreateFutures[dirPath], future)) {
+              dirCreateFutures.remove(dirPath);
+            }
+          }
+        }
+
         final List<_V2FileTarget> targets = <_V2FileTarget>[];
         for (var i = 0; i < rawFiles.length; i++) {
           final fileMeta = rawFiles[i];
@@ -1439,7 +1539,10 @@ class ReceiverController {
               targetSize: fileMeta["size"] as int,
               onPartialCreated: _activePartialPaths.add,
               onPartialFinalized: _activePartialPaths.remove,
+              ensureParentDir: ensureV2ParentDir,
               onBytesWritten: (bytes) => v2Session?.releaseWriteBudget(bytes),
+              onPumpStarted: () => v2Session?.onPumpStarted(),
+              onPumpFinished: () => v2Session?.onPumpFinished(),
               shouldFallbackOutOfOrder: () =>
                   v2Session?.shouldFallbackOutOfOrder ?? false,
               onWriteError: (err) => v2Session?.notifyWriteError(err),
@@ -1455,7 +1558,7 @@ class ReceiverController {
           fileTargets: targets,
           totalExpectedBytes: totalExpectedBytes,
           chunkTimeout: const Duration(
-            seconds: AppConstants.transferTimeoutSeconds,
+            seconds: AppConstants.payloadChunkTimeoutSeconds,
           ),
           isCancelled: () => _isCancelled || _isActiveTransferCancelled,
           onProgress: (deltaBytes, activeFileName) {
@@ -1611,6 +1714,24 @@ class ReceiverController {
 
       if (v2Session != null) {
         final activeV2 = v2Session;
+        int lastKeepaliveTick = activeV2.progressTick;
+        final Timer keepaliveTimer = Timer.periodic(
+          const Duration(seconds: 5),
+          (_) {
+            if (_isCancelled ||
+                _isActiveTransferCancelled ||
+                activeV2.aborted) {
+              return;
+            }
+            final currentTick = activeV2.progressTick;
+            if (currentTick == lastKeepaliveTick) return;
+            lastKeepaliveTick = currentTick;
+            try {
+              client.write('{"s":"k"}\n');
+            } catch (_) {}
+          },
+        );
+        try {
         if (reverseConnectTarget != null) {
           final int? fastDataPort = (metadata["dataPort"] as num?)?.toInt();
           final String? metaDataToken =
@@ -1802,12 +1923,16 @@ class ReceiverController {
             if (closeFutures.length >= 64) {
               await Future.wait(closeFutures);
               closeFutures.clear();
+              activeV2.recordProgressTick();
             }
           }
         }
         if (closeFutures.isNotEmpty) {
           await Future.wait(closeFutures);
           closeFutures.clear();
+        }
+        } finally {
+          keepaliveTimer.cancel();
         }
       } else {
         // Legacy v1 single-stream payload pipeline
@@ -1961,7 +2086,7 @@ class ReceiverController {
               !_isActiveTransferCancelled) {
             final hasNext = await reader.moveNext(
               timeout: const Duration(
-                seconds: AppConstants.transferTimeoutSeconds,
+                seconds: AppConstants.payloadChunkTimeoutSeconds,
               ),
             );
             if (!hasNext) break;

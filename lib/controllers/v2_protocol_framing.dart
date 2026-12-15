@@ -510,8 +510,12 @@ Future<({ServerSocket? plain, SecureServerSocket? secure})> bindTransferServer({
 /// backed by a non-pausing push queue so high-rate TCP/TLS streams never suffer per-packet
 /// `StreamIterator` pause/resume syscalls or per-packet `Timer` allocations.
 class BufferedSocketReader {
-  static const int _highWaterMarkBytes = 32 * 1024 * 1024;
-  static const int _lowWaterMarkBytes = 16 * 1024 * 1024;
+  // 4 MB high / 2 MB low per worker stream (= 16 MB total across 4 workers):
+  // holds ~160 ms of full-rate 100 MB/s 5GHz traffic per worker so large files
+  // never stall, while preventing 128 MB+ sender-ahead runaway and 60s+ pause
+  // drain stalls on multi-thousand tiny-file code folders (e.g. node_modules).
+  static const int _highWaterMarkBytes = 4 * 1024 * 1024;
+  static const int _lowWaterMarkBytes = 2 * 1024 * 1024;
 
   StreamSubscription<Uint8List>? _sub;
   final ListQueue<Uint8List> _queue = ListQueue<Uint8List>();

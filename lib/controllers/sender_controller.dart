@@ -71,7 +71,7 @@ class SenderController {
     bool Function()? isPrivateDirectLinkProvider,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
-    Duration flushTimeout = const Duration(seconds: 25),
+    Duration flushTimeout = const Duration(seconds: 60),
   }) async {
     // Supersede any lingering prior transfer waiters so an immediately retried
     // send wakes up an unwinding prior session cleanly without leaking timers.
@@ -111,6 +111,7 @@ class SenderController {
     ServerSocket? localReverseFastDataServer;
     final Set<Socket> localWorkerSockets = <Socket>{};
     final Set<void Function()> localAbortListeners = <void Function()>{};
+    final Set<void Function()> localKeepaliveListeners = <void Function()>{};
     final ListQueue<Completer<Socket>> localReverseDataWaiters =
         ListQueue<Completer<Socket>>();
     final List<Socket> localReverseUnclaimedData = <Socket>[];
@@ -347,6 +348,7 @@ class SenderController {
           cb();
         }
         localAbortListeners.clear();
+      localKeepaliveListeners.clear();
       }
 
       Future<void> flushWithTimeout(
@@ -366,12 +368,24 @@ class SenderController {
         }
 
         localAbortListeners.add(onAbort);
-        final timer = Timer(flushTimeout, () {
-          timedOut = true;
-          if (!done.isCompleted) {
-            done.complete();
-          }
-        });
+        late Timer timer;
+        void armTimer() {
+          timer = Timer(flushTimeout, () {
+            timedOut = true;
+            if (!done.isCompleted) {
+              done.complete();
+            }
+          });
+        }
+
+        void onKeepalive() {
+          if (done.isCompleted || timedOut) return;
+          timer.cancel();
+          armTimer();
+        }
+
+        armTimer();
+        localKeepaliveListeners.add(onKeepalive);
 
         socket.flush().then<void>(
           (_) {
@@ -391,6 +405,7 @@ class SenderController {
         } finally {
           timer.cancel();
           localAbortListeners.remove(onAbort);
+          localKeepaliveListeners.remove(onKeepalive);
         }
 
         if (isAborted()) {
@@ -723,6 +738,10 @@ class SenderController {
                 if (!doneCompleter.isCompleted) {
                   doneCompleter.complete();
                 }
+              } else if (response["s"] == "k") {
+                for (final cb in localKeepaliveListeners.toList()) {
+                  cb();
+                }
               }
             } catch (_) {}
           },
@@ -994,6 +1013,7 @@ class SenderController {
               int? cachedFileIdx;
               int? cachedRafCursor;
               int buffered = 0;
+              int bufferedFrames = 0;
               String lastFileName = '';
               Future<void>? pendingFlush;
               Object? flushError;
@@ -1057,9 +1077,12 @@ class SenderController {
                 workerSocket.add(frameBuf);
                 reportBytesSent(task.length, lastFileName);
                 buffered += frameLen;
+                bufferedFrames++;
 
-                if (buffered >= AppConstants.socketFlushThresholdBytes) {
+                if (buffered >= AppConstants.socketFlushThresholdBytes ||
+                    bufferedFrames >= AppConstants.socketFlushMaxFrames) {
                   buffered = 0;
+                  bufferedFrames = 0;
                   pendingFlush = flushWithTimeout(
                     workerSocket,
                     isAborted: isWorkerAborted,
@@ -1136,6 +1159,7 @@ class SenderController {
       } else {
         // Legacy v1 single-socket raw payload pump
         int bytesBuffered = 0;
+        int filesBuffered = 0;
         for (final f in fileList) {
           if (isTransferAborted()) throw activeAbortError();
           final File fileToRead = File(f["absPath"] as String);
@@ -1156,13 +1180,16 @@ class SenderController {
               controlSocket.add(bytes);
               bytesSentForFile = bytes.length;
               bytesBuffered += bytes.length;
+              filesBuffered++;
 
-              if (bytesBuffered >= AppConstants.socketFlushThresholdBytes) {
+              if (bytesBuffered >= AppConstants.socketFlushThresholdBytes ||
+                  filesBuffered >= AppConstants.socketFlushMaxFrames) {
                 await flushWithTimeout(
                   controlSocket,
                   isAborted: isTransferAborted,
                 );
                 bytesBuffered = 0;
+                filesBuffered = 0;
               }
               reportBytesSent(bytes.length, p.basename(f["path"] as String));
             } catch (e) {
@@ -1195,6 +1222,7 @@ class SenderController {
                     isAborted: isTransferAborted,
                   );
                   bytesBuffered = 0;
+                  filesBuffered = 0;
                 }
               } catch (e) {
                 if (isTransferAborted()) throw activeAbortError();
@@ -1245,12 +1273,45 @@ class SenderController {
         ),
       );
 
-      await doneCompleter.future.timeout(
-        const Duration(seconds: 60),
-        onTimeout: () {
-          throw "Timeout waiting for Receiver to finalize disk write.";
-        },
-      );
+      await () async {
+        if (doneCompleter.isCompleted) {
+          return doneCompleter.future;
+        }
+        final waitDone = Completer<void>();
+        late Timer doneTimer;
+        void armDoneTimer() {
+          doneTimer = Timer(const Duration(seconds: 60), () {
+            if (!waitDone.isCompleted) {
+              waitDone.completeError(
+                "Timeout waiting for Receiver to finalize disk write.",
+              );
+            }
+          });
+        }
+
+        void onKeepalive() {
+          if (waitDone.isCompleted) return;
+          doneTimer.cancel();
+          armDoneTimer();
+        }
+
+        armDoneTimer();
+        localKeepaliveListeners.add(onKeepalive);
+        doneCompleter.future.then<void>(
+          (_) {
+            if (!waitDone.isCompleted) waitDone.complete();
+          },
+          onError: (Object err, StackTrace st) {
+            if (!waitDone.isCompleted) waitDone.completeError(err, st);
+          },
+        );
+        try {
+          await waitDone.future;
+        } finally {
+          doneTimer.cancel();
+          localKeepaliveListeners.remove(onKeepalive);
+        }
+      }();
 
       // Receiver has confirmed all files are finalized on disk ("s":"d").
       // Teardown socket errors after DONE must never fail a completed transfer.
@@ -1359,6 +1420,7 @@ class SenderController {
         cb();
       }
       localAbortListeners.clear();
+      localKeepaliveListeners.clear();
       if (isCurrentSession &&
           identical(_activeAbortListeners, localAbortListeners)) {
         _activeAbortListeners = <void Function()>{};
