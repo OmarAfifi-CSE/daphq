@@ -18,7 +18,7 @@
     <img alt="Windows 10/11 + Android" src="https://img.shields.io/badge/Platforms-Windows_10%2F11_%2B_Android-448AFF?style=flat-square">
     <img alt="Offline Transfers" src="https://img.shields.io/badge/100%25_Local-No_Internet_Needed-64B5F6?style=flat-square">
     <img alt="Zero Telemetry" src="https://img.shields.io/badge/Telemetry-Zero-0A0A1A?style=flat-square">
-    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-167_Passing-2EA043?style=flat-square">
+    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-195_Passing-2EA043?style=flat-square">
   </p>
 
   <br>
@@ -128,7 +128,7 @@ git clone https://github.com/omarafifi-cse/daphq.git
 cd daphq
 flutter pub get
 
-# Static analysis & automated test suite (167 passing tests)
+# Static analysis & automated test suite (195 passing tests)
 flutter analyze
 flutter test
 ```
