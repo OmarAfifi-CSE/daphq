@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:daphq/controllers/receiver_controller.dart';
 import 'package:daphq/controllers/sender_controller.dart';
+import 'package:daphq/controllers/transfer_resume_store.dart';
 import 'package:daphq/controllers/v2_protocol_framing.dart';
 import 'package:daphq/cubits/transfer_cubit.dart';
 import 'package:daphq/cubits/transfer_state.dart';
@@ -170,6 +171,8 @@ class _FakeSenderController extends SenderController {
     String? Function()? expectedPeerFingerprintProvider,
     DeviceIdentity? localIdentity,
     int parallelStreams = 1,
+    bool adaptiveStreamScaling = false,
+    int resumeMinFileBytes = daphqResumeMinFileBytes,
     bool listenForReverseReceiver = false,
     String? reverseAuthToken,
     Duration reverseConnectTimeout = const Duration(seconds: 30),
@@ -298,6 +301,9 @@ class _FakeReceiverController extends ReceiverController {
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
+    int resumeMinFileBytes = daphqResumeMinFileBytes,
+    int resumeMinSavedBytes = daphqResumeMinSavedBytes,
+    Duration resumeTtl = daphqResumeDefaultTtl,
   }) async {
     lastTlsContext = tlsContext;
     capturedOnUpdate = onUpdate;
@@ -338,6 +344,9 @@ class _FakeReceiverController extends ReceiverController {
     Future<void>? abortSignal,
     bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
+    int resumeMinFileBytes = daphqResumeMinFileBytes,
+    int resumeMinSavedBytes = daphqResumeMinSavedBytes,
+    Duration resumeTtl = daphqResumeDefaultTtl,
     void Function()? onDone,
   }) async {
     capturedOnUpdate = onUpdate;

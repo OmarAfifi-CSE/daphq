@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import '../core/app_constants.dart';
 import '../security/device_identity_service.dart';
+import 'transfer_buffer_pool.dart';
 
 const int daphqChunkMagic = 0x44514332; // 'DQC2'
 const int daphqEofFileIndex = 0xFFFFFFFF;
@@ -346,6 +347,7 @@ Future<Socket> connectFastDataWithTlsFallback({
       sock.destroy();
       throw 'Transfer Cancelled';
     }
+    tuneTransferDataSocket(sock);
     return sock;
   }
 
@@ -366,6 +368,7 @@ Future<Socket> connectFastDataWithTlsFallback({
       fastSock.destroy();
       throw 'Transfer Cancelled';
     }
+    tuneTransferDataSocket(fastSock);
     return fastSock;
   } on SocketException {
     if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
@@ -510,12 +513,15 @@ Future<({ServerSocket? plain, SecureServerSocket? secure})> bindTransferServer({
 /// backed by a non-pausing push queue so high-rate TCP/TLS streams never suffer per-packet
 /// `StreamIterator` pause/resume syscalls or per-packet `Timer` allocations.
 class BufferedSocketReader {
-  // 4 MB high / 2 MB low per worker stream (= 16 MB total across 4 workers):
+  // Default 4 MB high / 2 MB low per worker stream (= 16 MB total across 4 workers):
   // holds ~160 ms of full-rate 100 MB/s 5GHz traffic per worker so large files
   // never stall, while preventing 128 MB+ sender-ahead runaway and 60s+ pause
   // drain stalls on multi-thousand tiny-file code folders (e.g. node_modules).
-  static const int _highWaterMarkBytes = 4 * 1024 * 1024;
-  static const int _lowWaterMarkBytes = 2 * 1024 * 1024;
+  static const int defaultHighWaterMarkBytes = 4 * 1024 * 1024;
+  static const int defaultLowWaterMarkBytes = 2 * 1024 * 1024;
+
+  int _highWaterMarkBytes;
+  int _lowWaterMarkBytes;
 
   StreamSubscription<Uint8List>? _sub;
   final ListQueue<Uint8List> _queue = ListQueue<Uint8List>();
@@ -531,8 +537,20 @@ class BufferedSocketReader {
 
   bool get isClosed => _isDone;
   Future<void> get closedFuture => _closedCompleter.future;
+  int get highWaterMarkBytes => _highWaterMarkBytes;
+  int get lowWaterMarkBytes => _lowWaterMarkBytes;
 
-  BufferedSocketReader(Socket socket) {
+  BufferedSocketReader(
+    Socket socket, {
+    int highWaterMarkBytes = defaultHighWaterMarkBytes,
+    int lowWaterMarkBytes = defaultLowWaterMarkBytes,
+  }) : this._withWatermarks(socket, highWaterMarkBytes, lowWaterMarkBytes);
+
+  BufferedSocketReader._withWatermarks(
+    Socket socket,
+    this._highWaterMarkBytes,
+    this._lowWaterMarkBytes,
+  ) {
     try {
       socket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
@@ -542,6 +560,17 @@ class BufferedSocketReader {
       onDone: _onDone,
       cancelOnError: true,
     );
+  }
+
+  /// Adjusts flow-control watermarks dynamically once a data worker attaches to
+  /// a session with known file-size density.
+  void updateWatermarks({
+    required int highWaterMarkBytes,
+    required int lowWaterMarkBytes,
+  }) {
+    _highWaterMarkBytes = highWaterMarkBytes;
+    _lowWaterMarkBytes = lowWaterMarkBytes;
+    _maybeResumeSub();
   }
 
   void _onData(Uint8List data) {
@@ -786,40 +815,78 @@ class ChunkTask {
 }
 
 /// Lock-free O(1)-memory work-stealing scheduler dividing non-empty files into chunks.
+/// Supports optional [initialOffsets] (mapping `fileIndex -> verifiedOffset`)
+/// for seamless Phase 4B resumable transfers.
 class ChunkWorkStealer {
   final List<Map<String, dynamic>> _files;
   final int _chunkSize;
+  final Map<int, int> _initialOffsets;
   int _fileIndex = 0;
   int _offset = 0;
+  bool _initializedCurrentFile = false;
 
-  ChunkWorkStealer(this._files, {this._chunkSize = daphqChunkSizeBytes});
+  ChunkWorkStealer(
+    List<Map<String, dynamic>> files, {
+    int chunkSize = daphqChunkSizeBytes,
+    Map<int, int>? initialOffsets,
+  }) : this._internal(files, chunkSize, initialOffsets ?? const <int, int>{});
 
-  ChunkTask? nextTask() {
+  ChunkWorkStealer._internal(
+    this._files,
+    this._chunkSize,
+    this._initialOffsets,
+  );
+
+  void _advanceToNextPendingFile() {
     while (_fileIndex < _files.length) {
-      final entry = _files[_fileIndex];
-      final size = entry['size'] as int;
+      final size = _files[_fileIndex]['size'] as int;
+      if (!_initializedCurrentFile) {
+        final resumeOffset = _initialOffsets[_fileIndex] ?? 0;
+        _offset = resumeOffset > 0
+            ? (resumeOffset > size ? size : resumeOffset)
+            : 0;
+        _initializedCurrentFile = true;
+      }
       if (size <= 0 || _offset >= size) {
         _fileIndex++;
         _offset = 0;
+        _initializedCurrentFile = false;
         continue;
       }
-
-      final remaining = size - _offset;
-      final len = remaining <= _chunkSize ? remaining : _chunkSize;
-      final task = ChunkTask(
-        fileIndex: _fileIndex,
-        absPath: entry['absPath'] as String,
-        offset: _offset,
-        length: len,
-      );
-      _offset += len;
-      if (_offset >= size) {
-        _fileIndex++;
-        _offset = 0;
-      }
-      return task;
+      return;
     }
-    return null;
+  }
+
+  /// Returns true when the next pending work unit is a complete tiny file
+  /// (`offset == 0 && 0 < size <= maxBytes`), eligible for async read prefetch.
+  bool peekNextIsTiny(int maxBytes) {
+    _advanceToNextPendingFile();
+    if (_fileIndex >= _files.length) return false;
+    final size = _files[_fileIndex]['size'] as int;
+    return _offset == 0 && size > 0 && size <= maxBytes;
+  }
+
+  ChunkTask? nextTask() {
+    _advanceToNextPendingFile();
+    if (_fileIndex >= _files.length) return null;
+
+    final entry = _files[_fileIndex];
+    final size = entry['size'] as int;
+    final remaining = size - _offset;
+    final len = remaining <= _chunkSize ? remaining : _chunkSize;
+    final task = ChunkTask(
+      fileIndex: _fileIndex,
+      absPath: entry['absPath'] as String,
+      offset: _offset,
+      length: len,
+    );
+    _offset += len;
+    if (_offset >= size) {
+      _fileIndex++;
+      _offset = 0;
+      _initializedCurrentFile = false;
+    }
+    return task;
   }
 }
 
@@ -833,6 +900,7 @@ Future<void> consumeV2WorkerFrames({
     int offset,
     Uint8List payload,
   ) onChunk,
+  ReceiverPayloadBufferPool? bufferPool,
 }) async {
   final headerBuf = Uint8List(daphqFrameHeaderSize);
   var headerFilled = 0;
@@ -890,7 +958,9 @@ Future<void> consumeV2WorkerFrames({
             }
             continue;
           }
-          payloadBuf = Uint8List(payloadLen);
+          payloadBuf = bufferPool != null
+              ? bufferPool.acquire(payloadLen)
+              : Uint8List(payloadLen);
           payloadFilled = 0;
         }
       } else {
@@ -913,24 +983,35 @@ Future<void> consumeV2WorkerFrames({
     }
   }
 
-  final initial = reader.takeLeftover();
-  if (initial.isNotEmpty) {
-    await processChunkBytes(initial);
-  }
-
-  while (!sawEof && !isCancelled()) {
-    final syncChunk = reader.tryMoveNextSync();
-    if (syncChunk != null) {
-      await processChunkBytes(syncChunk);
-      continue;
+  try {
+    final initial = reader.takeLeftover();
+    if (initial.isNotEmpty) {
+      await processChunkBytes(initial);
     }
-    final hasNext = await reader.moveNext(timeout: chunkTimeout);
-    if (!hasNext) break;
-    await processChunkBytes(reader.current);
-  }
 
-  if (!sawEof && !isCancelled() && (headerFilled > 0 || payloadBuf != null)) {
-    throw const SocketException('Worker stream terminated mid-frame');
+    while (!sawEof && !isCancelled()) {
+      final syncChunk = reader.tryMoveNextSync();
+      if (syncChunk != null) {
+        await processChunkBytes(syncChunk);
+        continue;
+      }
+      final hasNext = await reader.moveNext(timeout: chunkTimeout);
+      if (!hasNext) break;
+      await processChunkBytes(reader.current);
+    }
+
+    if (!sawEof && !isCancelled()) {
+      throw SocketException(
+        (headerFilled > 0 || payloadBuf != null)
+            ? 'Worker stream terminated mid-frame'
+            : 'Worker stream terminated before EOF frame',
+      );
+    }
+  } finally {
+    if (payloadBuf != null && bufferPool != null) {
+      bufferPool.release(payloadBuf!);
+      payloadBuf = null;
+    }
   }
 }
 
@@ -999,10 +1080,20 @@ class V2OrderedChunkCoalescer {
           ? _flushedRanges.first.end
           : 0;
 
-  void enqueue(int offset, Uint8List data) {
+  void seedFlushedPrefix(int verifiedOffset) {
+    if (verifiedOffset <= 0) return;
+    _recordFlushedRange(0, verifiedOffset);
+  }
+
+  void enqueue(
+    int offset,
+    Uint8List data, {
+    void Function(Uint8List replaced)? onReplaced,
+  }) {
     final existing = _chunks[offset];
     if (existing != null) {
       _pendingBytes -= existing.length;
+      onReplaced?.call(existing);
     }
     _chunks[offset] = data;
     _pendingBytes += data.length;
@@ -1069,7 +1160,12 @@ class V2OrderedChunkCoalescer {
     return CoalescedChunkBatch(offset: res.offset, bytes: combined);
   }
 
-  void clear() {
+  void clear({void Function(Uint8List chunk)? onDiscard}) {
+    if (onDiscard != null && _chunks.isNotEmpty) {
+      for (final chunk in _chunks.values) {
+        onDiscard(chunk);
+      }
+    }
     _chunks.clear();
     _flushedRanges.clear();
     _pendingBytes = 0;

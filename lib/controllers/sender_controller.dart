@@ -10,6 +10,9 @@ import '../core/app_constants.dart';
 import '../fabric/smart_link_evaluator.dart';
 import '../models/transfer_model.dart';
 import '../security/device_identity_service.dart';
+import 'tiny_file_prefetcher.dart';
+import 'transfer_buffer_pool.dart';
+import 'transfer_resume_store.dart';
 import 'v2_protocol_framing.dart';
 
 /// Typed exception thrown by [SenderController.sendData] carrying the
@@ -46,6 +49,9 @@ class SenderController {
   int _activeTransferSeq = 0;
   String? _cancelReason;
   bool _wasRejectedByReceiver = false;
+  bool _canSendJsonCancelOnControl = false;
+  Socket? _closingCancelSocket;
+  Future<void> _pendingCancelFuture = Future<void>.value();
   String? _currentTargetDeviceName;
 
   /// Sends files or folders to the receiver at [targetIp] (or awaits reverse outbound
@@ -62,6 +68,8 @@ class SenderController {
     String? Function()? expectedPeerFingerprintProvider,
     DeviceIdentity? localIdentity,
     int parallelStreams = 1,
+    bool adaptiveStreamScaling = false,
+    int resumeMinFileBytes = daphqResumeMinFileBytes,
     bool listenForReverseReceiver = false,
     String? reverseAuthToken,
     Duration reverseConnectTimeout = const Duration(seconds: 30),
@@ -99,6 +107,7 @@ class SenderController {
     _isCancelled = false;
     _cancelReason = null;
     _wasRejectedByReceiver = false;
+    _canSendJsonCancelOnControl = false;
     _currentTargetDeviceName = targetDeviceName;
 
     Socket? controlSocket;
@@ -121,6 +130,7 @@ class SenderController {
     Completer<void>? localDoneCompleter;
     final Stopwatch stopwatch = Stopwatch();
     int sentBytes = 0;
+    int resumedBytes = 0;
     double totalSizeBytes = 0;
     String? originalName;
     bool sentMetadataHeader = false;
@@ -283,7 +293,51 @@ class SenderController {
           ? resolveName(paths[0])
           : "${resolveName(paths[0])} and ${paths.length - 1} more";
 
-      final int requestedStreams = parallelStreams.clamp(1, 4);
+      int nonEmptyFileCount = 0;
+      final List<Map<String, dynamic>> resumeCandidates =
+          <Map<String, dynamic>>[];
+      for (final entry in fileList) {
+        final int sz = entry["size"] as int;
+        if (sz > 0) {
+          nonEmptyFileCount++;
+          if (resumeMinFileBytes > 0 && sz >= resumeMinFileBytes) {
+            resumeCandidates.add(entry);
+          }
+        }
+      }
+
+      // Compute fast head/mid/tail SHA-256 fingerprints only for large files
+      // eligible for Phase 4B resume (bounded batches of 16, <1 ms per file).
+      if (resumeCandidates.isNotEmpty) {
+        const int fpBatch = 16;
+        for (int i = 0; i < resumeCandidates.length; i += fpBatch) {
+          if (isTransferAborted()) throw "Transfer Cancelled";
+          final end = (i + fpBatch < resumeCandidates.length)
+              ? i + fpBatch
+              : resumeCandidates.length;
+          final slice = resumeCandidates.sublist(i, end);
+          await Future.wait(
+            slice.map((entry) async {
+              final fp = await TransferResumeStore.computeFastFileFingerprint(
+                entry["absPath"] as String,
+                entry["size"] as int,
+              );
+              if (fp != null) {
+                entry["fp"] = fp;
+              }
+            }),
+          );
+        }
+      }
+
+      if (isTransferAborted()) throw "Transfer Cancelled";
+
+      final int requestedStreams = TransferTuningProfile.resolveSenderStreams(
+        requestedStreams: parallelStreams,
+        totalSizeBytes: totalSizeBytes.toInt(),
+        nonEmptyFileCount: nonEmptyFileCount,
+        adaptiveStreamScaling: adaptiveStreamScaling,
+      );
       final bool isV2Requested = useTls ||
           requestedStreams > 1 ||
           localIdentity != null ||
@@ -309,7 +363,13 @@ class SenderController {
         "isFolder":
             paths.length > 1 || FileSystemEntity.isDirectorySync(paths[0]),
         "files": fileList
-            .map((e) => {"path": e["path"], "size": e["size"]})
+            .map(
+              (e) => <String, dynamic>{
+                "path": e["path"],
+                "size": e["size"],
+                if (e["fp"] != null) "fp": e["fp"],
+              },
+            )
             .toList(),
         if (emptyDirs.isNotEmpty) "emptyDirs": emptyDirs,
       };
@@ -511,7 +571,9 @@ class SenderController {
             !useTls ||
             SmartLinkEvaluator.isPrivateDirectLinkIp(controlPeerIp) ||
             (isPrivateDirectLinkProvider?.call() ?? false);
-        if (isV2Requested && parallelStreams > 1 && allowPlainReverseFastData) {
+        if (isV2Requested &&
+            requestedStreams > 1 &&
+            allowPlainReverseFastData) {
           if (useTls && ctrl.peerSupportsDataAuth) {
             reverseDataToken = generateTransferSessionId();
             metadata["dataToken"] = reverseDataToken;
@@ -876,16 +938,48 @@ class SenderController {
         }
       }
 
+      final Map<int, int> resumeOffsets = <int, int>{};
+      final rawResumeOffsets = readyResponse["resumeOffsets"];
+      if (negotiatedVersion >= 2 &&
+          acceptedStreams > 1 &&
+          rawResumeOffsets is Map) {
+        for (final entry in rawResumeOffsets.entries) {
+          final int? fileIdx = int.tryParse(entry.key.toString());
+          final int? offset = (entry.value as num?)?.toInt();
+          if (fileIdx == null ||
+              offset == null ||
+              fileIdx < 0 ||
+              fileIdx >= fileList.length) {
+            continue;
+          }
+          final int fileSize = fileList[fileIdx]["size"] as int;
+          if (offset > 0 && offset <= fileSize) {
+            resumeOffsets[fileIdx] = offset;
+          }
+        }
+      }
+      resumedBytes = resumeOffsets.values.fold<int>(0, (sum, v) => sum + v);
+      sentBytes = resumedBytes;
+
       if (isTransferAborted()) {
         throw activeAbortError();
+      }
+      // Control socket is strictly JSON-only ONLY after READY negotiates v2
+      // multi-stream (streams > 1); never inject JSON cancel frames on a
+      // single-stream / v1 raw payload socket.
+      if (myTransferSeq == _activeTransferSeq &&
+          negotiatedVersion >= 2 &&
+          acceptedStreams > 1) {
+        _canSendJsonCancelOnControl = true;
       }
       stopwatch.start();
       emitUpdate(
         TransferModel(
           status: "Sending files...",
           fileName: originalName,
+          transferred: sentBytes / 1024 / 1024,
           totalSize: totalSizeBytes / 1024 / 1024,
-          progress: 0.0,
+          progress: totalSizeBytes > 0 ? sentBytes / totalSizeBytes : 0.0,
           phase: TransferPhase.sending,
         ),
       );
@@ -910,10 +1004,24 @@ class SenderController {
       }
 
       if (negotiatedVersion >= 2 && acceptedStreams > 1) {
-        final int workerChunkSize = totalSizeBytes >= 32 * 1024 * 1024
-            ? 2 * 1024 * 1024
-            : 1024 * 1024;
-        final stealer = ChunkWorkStealer(fileList, chunkSize: workerChunkSize);
+        final bool isDesktop =
+            Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+        final int workerChunkSize = TransferTuningProfile.resolveSenderChunkSize(
+          totalSizeBytes: totalSizeBytes.toInt(),
+          nonEmptyFileCount: nonEmptyFileCount,
+          isDesktop: isDesktop,
+        );
+        final stealer = ChunkWorkStealer(
+          fileList,
+          chunkSize: workerChunkSize,
+          initialOffsets: resumeOffsets.isEmpty ? null : resumeOffsets,
+        );
+        final ListQueue<Uint8List> sharedSmallSlabs = ListQueue<Uint8List>();
+        final prefetcher = TinyFilePrefetcher(
+          stealer: stealer,
+          sharedSmallSlabs: sharedSmallSlabs,
+        );
+        prefetcher.prime();
 
         bool sessionAborted = false;
         Object? firstWorkerError;
@@ -922,11 +1030,13 @@ class SenderController {
         Future<Socket> acquireWorkerSocket(int workerIdx) async {
           if (listenForReverseReceiver) {
             if (localReverseUnclaimedData.isNotEmpty) {
-              return localReverseUnclaimedData.removeAt(0);
+              final sock = localReverseUnclaimedData.removeAt(0);
+              tuneTransferDataSocket(sock);
+              return sock;
             }
             final c = Completer<Socket>();
             localReverseDataWaiters.addLast(c);
-            return c.future.timeout(
+            final sock = await c.future.timeout(
               const Duration(seconds: 15),
               onTimeout: () {
                 localReverseDataWaiters.remove(c);
@@ -935,6 +1045,8 @@ class SenderController {
                 );
               },
             );
+            tuneTransferDataSocket(sock);
+            return sock;
           }
 
           final bool allowFastDataPort =
@@ -977,6 +1089,7 @@ class SenderController {
 
         void abortWorkersImmediately(Object error) {
           sessionAborted = true;
+          prefetcher.cancel();
           final Object effectiveError =
               (!_isCancelled &&
                       controlAbortError != null &&
@@ -998,138 +1111,191 @@ class SenderController {
           }
         }
 
-        await Future.wait(
-          List<Future<void>>.generate(acceptedStreams, (workerIdx) async {
-            if (isWorkerAborted()) return;
-            Socket? workerSocket;
-            RandomAccessFile? cachedRaf;
-            try {
-              workerSocket = await acquireWorkerSocket(workerIdx);
-              if (isWorkerAborted()) {
-                workerSocket.destroy();
-                return;
-              }
-              localWorkerSockets.add(workerSocket);
-              int? cachedFileIdx;
-              int? cachedRafCursor;
-              int buffered = 0;
-              int bufferedFrames = 0;
-              String lastFileName = '';
-              Future<void>? pendingFlush;
-              Object? flushError;
-
-              Future<void> awaitPendingFlush() async {
-                final inflight = pendingFlush;
-                if (inflight == null) return;
-                pendingFlush = null;
-                await inflight;
-                if (flushError != null) {
-                  throw flushError!;
+        try {
+          await Future.wait(
+            List<Future<void>>.generate(acceptedStreams, (workerIdx) async {
+              if (isWorkerAborted()) return;
+              Socket? workerSocket;
+              RandomAccessFile? cachedRaf;
+              final workerPool = SenderFrameBufferPool(
+                largeSlabBytes: daphqFrameHeaderSize + workerChunkSize,
+                sharedSmallSlabs: sharedSmallSlabs,
+              );
+              try {
+                workerSocket = await acquireWorkerSocket(workerIdx);
+                if (isWorkerAborted()) {
+                  workerSocket.destroy();
+                  return;
                 }
-              }
+                localWorkerSockets.add(workerSocket);
+                int? cachedFileIdx;
+                int? cachedRafCursor;
+                int buffered = 0;
+                int bufferedFrames = 0;
+                String lastFileName = '';
+                Future<void>? pendingFlush;
+                Object? flushError;
 
-              while (!isWorkerAborted()) {
-                final task = stealer.nextTask();
-                if (task == null) break;
-
-                if (cachedFileIdx != task.fileIndex) {
-                  await cachedRaf?.close();
-                  cachedRaf = await File(task.absPath).open(
-                    mode: FileMode.read,
-                  );
-                  cachedFileIdx = task.fileIndex;
-                  cachedRafCursor = 0;
+                Future<void> awaitPendingFlush() async {
+                  final inflight = pendingFlush;
+                  if (inflight == null) return;
+                  pendingFlush = null;
+                  try {
+                    await inflight;
+                  } finally {
+                    workerPool.releaseInflight();
+                  }
+                  if (flushError != null) {
+                    throw flushError!;
+                  }
                 }
 
-                // Read header+payload into one contiguous frame buffer while
-                // any prior pipelined socket flush drains over TLS/TCP.
-                final frameLen = daphqFrameHeaderSize + task.length;
-                final frameBuf = Uint8List(frameLen);
-                if (cachedRafCursor != task.offset) {
-                  await cachedRaf!.setPosition(task.offset);
-                }
-                int totalRead = 0;
-                while (totalRead < task.length) {
-                  final readCount = await cachedRaf!.readInto(
+                while (!isWorkerAborted()) {
+                  final workItem = prefetcher.takeNext();
+                  if (workItem == null) break;
+
+                  late final ChunkTask task;
+                  late final Uint8List frameBuf;
+                  late final int frameLen;
+
+                  if (workItem.prefetchedFuture != null) {
+                    final prefetched = await workItem.prefetchedFuture!;
+                    task = prefetched.task;
+                    frameBuf = prefetched.buffer;
+                    frameLen = prefetched.frameLength;
+                    if (isWorkerAborted()) {
+                      workerPool.discardLeased(frameBuf);
+                      break;
+                    }
+                  } else {
+                    task = workItem.chunkTask!;
+                    if (cachedFileIdx != task.fileIndex) {
+                      await cachedRaf?.close();
+                      cachedRaf = await File(task.absPath).open(
+                        mode: FileMode.read,
+                      );
+                      cachedFileIdx = task.fileIndex;
+                      cachedRafCursor = 0;
+                    }
+
+                    // Read payload into a reusable slab disjoint from both
+                    // activeBank and inflightBank while any prior socket flush
+                    // drains over TLS/TCP.
+                    frameLen = daphqFrameHeaderSize + task.length;
+                    frameBuf = workerPool.acquire(frameLen);
+                    try {
+                      if (cachedRafCursor != task.offset) {
+                        await cachedRaf!.setPosition(task.offset);
+                      }
+                      int totalRead = 0;
+                      while (totalRead < task.length) {
+                        final readCount = await cachedRaf!.readInto(
+                          frameBuf,
+                          daphqFrameHeaderSize + totalRead,
+                          frameLen,
+                        );
+                        if (readCount <= 0) break;
+                        totalRead += readCount;
+                      }
+                      if (totalRead != task.length) {
+                        throw "File '${p.basename(task.absPath)}' changed on disk during transfer.";
+                      }
+                      cachedRafCursor = task.offset + totalRead;
+                    } catch (_) {
+                      workerPool.discardLeased(frameBuf);
+                      rethrow;
+                    }
+                    if (isWorkerAborted()) {
+                      workerPool.discardLeased(frameBuf);
+                      break;
+                    }
+                  }
+
+                  try {
+                    await awaitPendingFlush();
+                  } catch (_) {
+                    workerPool.discardLeased(frameBuf);
+                    rethrow;
+                  }
+                  if (isWorkerAborted()) {
+                    workerPool.discardLeased(frameBuf);
+                    break;
+                  }
+
+                  lastFileName = p.basename(task.absPath);
+                  writeV2FrameHeaderTo(
                     frameBuf,
-                    daphqFrameHeaderSize + totalRead,
-                    frameLen,
+                    fileIndex: task.fileIndex,
+                    fileOffset: task.offset,
+                    payloadLength: task.length,
                   );
-                  if (readCount <= 0) break;
-                  totalRead += readCount;
+                  final Uint8List frameView = frameBuf.length == frameLen
+                      ? frameBuf
+                      : Uint8List.sublistView(frameBuf, 0, frameLen);
+                  workerSocket.add(frameView);
+                  workerPool.markQueued(frameBuf);
+                  reportBytesSent(task.length, lastFileName);
+                  buffered += frameLen;
+                  bufferedFrames++;
+
+                  if (buffered >= AppConstants.socketFlushThresholdBytes ||
+                      bufferedFrames >= AppConstants.socketFlushMaxFrames) {
+                    buffered = 0;
+                    bufferedFrames = 0;
+                    workerPool.rotateToInflight();
+                    pendingFlush = flushWithTimeout(
+                      workerSocket,
+                      isAborted: isWorkerAborted,
+                    ).catchError((Object err) {
+                      flushError ??= err;
+                    });
+                  }
                 }
-                if (totalRead != task.length) {
-                  throw "File '${p.basename(task.absPath)}' changed on disk during transfer.";
-                }
-                cachedRafCursor = task.offset + totalRead;
-                if (isWorkerAborted()) break;
 
                 await awaitPendingFlush();
-                if (isWorkerAborted()) break;
-
-                lastFileName = p.basename(task.absPath);
-                writeV2FrameHeaderTo(
-                  frameBuf,
-                  fileIndex: task.fileIndex,
-                  fileOffset: task.offset,
-                  payloadLength: task.length,
-                );
-                workerSocket.add(frameBuf);
-                reportBytesSent(task.length, lastFileName);
-                buffered += frameLen;
-                bufferedFrames++;
-
-                if (buffered >= AppConstants.socketFlushThresholdBytes ||
-                    bufferedFrames >= AppConstants.socketFlushMaxFrames) {
-                  buffered = 0;
-                  bufferedFrames = 0;
-                  pendingFlush = flushWithTimeout(
+                if (buffered > 0 && !isWorkerAborted()) {
+                  await flushWithTimeout(
                     workerSocket,
                     isAborted: isWorkerAborted,
-                  ).catchError((Object err) {
-                    flushError ??= err;
-                  });
+                  );
+                  workerPool.releaseActive();
                 }
-              }
 
-              await awaitPendingFlush();
-              if (buffered > 0 && !isWorkerAborted()) {
+                if (isWorkerAborted()) {
+                  throw firstWorkerError ?? activeAbortError();
+                }
+
+                workerSocket.add(buildV2EofFrame());
                 await flushWithTimeout(
                   workerSocket,
                   isAborted: isWorkerAborted,
                 );
-              }
-
-              if (isWorkerAborted()) {
-                throw firstWorkerError ?? activeAbortError();
-              }
-
-              workerSocket.add(buildV2EofFrame());
-              await flushWithTimeout(
-                workerSocket,
-                isAborted: isWorkerAborted,
-              );
-            } catch (e) {
-              abortWorkersImmediately(e);
-            } finally {
-              await cachedRaf?.close();
-              if (workerSocket != null) {
-                localWorkerSockets.remove(workerSocket);
-                if (isWorkerAborted()) {
-                  workerSocket.destroy();
-                } else {
-                  try {
-                    await workerSocket.close().timeout(
-                      const Duration(seconds: 2),
-                    );
-                  } catch (_) {
+              } catch (e) {
+                abortWorkersImmediately(e);
+              } finally {
+                workerPool.clear();
+                await cachedRaf?.close();
+                if (workerSocket != null) {
+                  localWorkerSockets.remove(workerSocket);
+                  if (isWorkerAborted()) {
                     workerSocket.destroy();
+                  } else {
+                    try {
+                      await workerSocket.close().timeout(
+                        const Duration(seconds: 2),
+                      );
+                    } catch (_) {
+                      workerSocket.destroy();
+                    }
                   }
                 }
               }
-            }
-          }),
-        );
+            }),
+          );
+        } finally {
+          prefetcher.cancel();
+          sharedSmallSlabs.clear();
+        }
         if (firstWorkerError != null) {
           // If a data worker saw a peer reset / Winsock abort (10053) just
           // milliseconds before TLS control delivered REJECTED (CANCELLED),
@@ -1257,8 +1423,10 @@ class SenderController {
       }
       stopwatch.stop();
       final double finalMB = totalSizeBytes / 1024 / 1024;
+      final double newlySentMB =
+          ((sentBytes - resumedBytes).clamp(0, sentBytes)) / 1024 / 1024;
       final double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-      final double avg = elapsedSec > 0.001 ? (finalMB / elapsedSec) : 0.0;
+      final double avg = elapsedSec > 0.001 ? (newlySentMB / elapsedSec) : 0.0;
 
       emitUpdate(
         TransferModel(
@@ -1487,9 +1655,6 @@ class SenderController {
         }
       }
 
-      try {
-        await controlReader?.cancel();
-      } catch (_) {}
       for (final r in auxiliaryReaders) {
         try {
           await r.cancel();
@@ -1502,13 +1667,28 @@ class SenderController {
         } catch (_) {}
       }
       localWorkerSockets.clear();
-      try {
-        controlSocket?.destroy();
-      } catch (_) {}
+      if (!identical(_closingCancelSocket, controlSocket)) {
+        try {
+          await controlReader?.cancel();
+        } catch (_) {}
+        try {
+          controlSocket?.destroy();
+        } catch (_) {}
+      } else {
+        final readerToCancel = controlReader;
+        unawaited(
+          _pendingCancelFuture.whenComplete(() async {
+            try {
+              await readerToCancel?.cancel();
+            } catch (_) {}
+          }),
+        );
+      }
       if (isCurrentSession) {
         if (identical(_activeSocket, controlSocket)) {
           _activeSocket = null;
         }
+        _canSendJsonCancelOnControl = false;
         _isCancelled = false;
       }
     }
@@ -1785,8 +1965,43 @@ class SenderController {
     _reversePlainServer?.close();
     _reverseSecureServer?.close();
     _reverseFastDataServer?.close();
-    _activeSocket?.destroy();
+    final activeControl = _activeSocket;
+    final bool notifyPeerCancel = _canSendJsonCancelOnControl;
     _activeSocket = null;
+    _canSendJsonCancelOnControl = false;
+    if (activeControl != null && notifyPeerCancel) {
+      // Queue explicit CANCELLED on the JSON-only v2 control socket BEFORE
+      // destroying worker sockets so the receiver observes REJECTED cleanly
+      // and deletes partials immediately instead of retaining them for resume.
+      _closingCancelSocket = activeControl;
+      final cancelFuture = () async {
+        try {
+          activeControl.write(
+            '${jsonEncode({"status": "REJECTED", "reason": "CANCELLED"})}\n',
+          );
+          await activeControl.flush().timeout(
+            const Duration(milliseconds: 80),
+          );
+          await activeControl.close().timeout(
+            const Duration(milliseconds: 50),
+          );
+        } catch (_) {
+        } finally {
+          try {
+            activeControl.destroy();
+          } catch (_) {}
+          if (identical(_closingCancelSocket, activeControl)) {
+            _closingCancelSocket = null;
+          }
+        }
+      }();
+      _pendingCancelFuture = cancelFuture;
+      unawaited(cancelFuture);
+    } else if (activeControl != null) {
+      try {
+        activeControl.destroy();
+      } catch (_) {}
+    }
     for (final ws in _activeWorkerSockets.toList()) {
       try {
         ws.destroy();

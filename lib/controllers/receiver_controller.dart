@@ -10,6 +10,8 @@ import '../core/app_constants.dart';
 import '../fabric/smart_link_evaluator.dart';
 import '../models/transfer_model.dart';
 import '../security/device_identity_service.dart';
+import 'transfer_buffer_pool.dart';
+import 'transfer_resume_store.dart';
 import 'v2_protocol_framing.dart';
 
 export '../models/transfer_model.dart' show TransferPhase;
@@ -19,10 +21,16 @@ class _V2FileTarget {
   final String partialPath;
   final String targetPath;
   final int targetSize;
+  final String? fingerprint;
+  final int initialVerifiedOffset;
+  final bool alreadyFinalizedOnDisk;
+  final int resumeMinFileBytes;
+  final int resumeMinSavedBytes;
   final void Function(String path) onPartialCreated;
   final void Function(String path) onPartialFinalized;
   final Future<void> Function(String dirPath) ensureParentDir;
   final void Function(int bytes)? onBytesWritten;
+  final void Function(Uint8List payload)? onPayloadConsumed;
   final void Function()? onPumpStarted;
   final void Function()? onPumpFinished;
   final bool Function()? shouldFallbackOutOfOrder;
@@ -31,6 +39,8 @@ class _V2FileTarget {
   int bytesReceived = 0;
   int _writtenBytes = 0;
   final List<({int start, int end})> _writtenRanges = <({int start, int end})>[];
+  final List<({int start, int end})> _diskWrittenRanges =
+      <({int start, int end})>[];
   final V2OrderedChunkCoalescer _coalescer = V2OrderedChunkCoalescer();
   RandomAccessFile? _raf;
   int? _lastWriteCursor;
@@ -47,19 +57,48 @@ class _V2FileTarget {
     _aborted = true;
   }
 
+  /// Contiguous byte prefix `[0 .. end)` durably written to `_raf` on disk.
+  int get flushedContiguousEnd =>
+      _diskWrittenRanges.isNotEmpty && _diskWrittenRanges.first.start == 0
+          ? _diskWrittenRanges.first.end
+          : 0;
+
   _V2FileTarget({
     required this.partialPath,
     required this.targetPath,
     required this.targetSize,
+    this.fingerprint,
+    this.initialVerifiedOffset = 0,
+    this.alreadyFinalizedOnDisk = false,
+    this.resumeMinFileBytes = daphqResumeMinFileBytes,
+    this.resumeMinSavedBytes = daphqResumeMinSavedBytes,
     required this.onPartialCreated,
     required this.onPartialFinalized,
     required this.ensureParentDir,
     this.onBytesWritten,
+    this.onPayloadConsumed,
     this.onPumpStarted,
     this.onPumpFinished,
     this.shouldFallbackOutOfOrder,
     this.onWriteError,
-  });
+  }) {
+    if (alreadyFinalizedOnDisk && targetSize > 0) {
+      bytesReceived = targetSize;
+      _writtenBytes = targetSize;
+      _writtenRanges.add((start: 0, end: targetSize));
+      _diskWrittenRanges.add((start: 0, end: targetSize));
+      _coalescer.seedFlushedPrefix(targetSize);
+      _finalized = true;
+    } else if (initialVerifiedOffset > 0 && initialVerifiedOffset < targetSize) {
+      bytesReceived = initialVerifiedOffset;
+      _writtenBytes = initialVerifiedOffset;
+      _writtenRanges.add((start: 0, end: initialVerifiedOffset));
+      _diskWrittenRanges.add((start: 0, end: initialVerifiedOffset));
+      _coalescer.seedFlushedPrefix(initialVerifiedOffset);
+      _partialTouched = true;
+      onPartialCreated(partialPath);
+    }
+  }
 
   bool get _isAllBytesRecorded =>
       bytesReceived == targetSize &&
@@ -67,33 +106,53 @@ class _V2FileTarget {
       _writtenRanges.first.start == 0 &&
       _writtenRanges.first.end == targetSize;
 
-  void _recordRangeAndMerge(int start, int length) {
+  static void _insertAndMergeRange(
+    List<({int start, int end})> ranges,
+    int start,
+    int length, {
+    required bool rejectOverlap,
+  }) {
     final int end = start + length;
     int insertIdx = 0;
-    while (insertIdx < _writtenRanges.length &&
-        _writtenRanges[insertIdx].start < start) {
+    while (insertIdx < ranges.length && ranges[insertIdx].start < start) {
       insertIdx++;
     }
-    if (insertIdx > 0 && _writtenRanges[insertIdx - 1].end > start) {
-      throw const FormatException('Overlapping or duplicate chunk range');
-    }
-    if (insertIdx < _writtenRanges.length && _writtenRanges[insertIdx].start < end) {
-      throw const FormatException('Overlapping or duplicate chunk range');
+    if (rejectOverlap) {
+      if (insertIdx > 0 && ranges[insertIdx - 1].end > start) {
+        throw const FormatException('Overlapping or duplicate chunk range');
+      }
+      if (insertIdx < ranges.length && ranges[insertIdx].start < end) {
+        throw const FormatException('Overlapping or duplicate chunk range');
+      }
     }
 
     int mergedStart = start;
     int mergedEnd = end;
-    if (insertIdx > 0 && _writtenRanges[insertIdx - 1].end == start) {
-      mergedStart = _writtenRanges[insertIdx - 1].start;
-      _writtenRanges.removeAt(insertIdx - 1);
+    if (insertIdx > 0 && ranges[insertIdx - 1].end >= start) {
+      mergedStart = ranges[insertIdx - 1].start;
+      if (ranges[insertIdx - 1].end > mergedEnd) {
+        mergedEnd = ranges[insertIdx - 1].end;
+      }
+      ranges.removeAt(insertIdx - 1);
       insertIdx--;
     }
-    if (insertIdx < _writtenRanges.length && _writtenRanges[insertIdx].start == end) {
-      mergedEnd = _writtenRanges[insertIdx].end;
-      _writtenRanges.removeAt(insertIdx);
+    while (insertIdx < ranges.length && ranges[insertIdx].start <= mergedEnd) {
+      if (ranges[insertIdx].end > mergedEnd) {
+        mergedEnd = ranges[insertIdx].end;
+      }
+      ranges.removeAt(insertIdx);
     }
-    _writtenRanges.insert(insertIdx, (start: mergedStart, end: mergedEnd));
+    ranges.insert(insertIdx, (start: mergedStart, end: mergedEnd));
+  }
+
+  void _recordRangeAndMerge(int start, int length) {
+    _insertAndMergeRange(_writtenRanges, start, length, rejectOverlap: true);
     bytesReceived += length;
+  }
+
+  void _recordDiskWrittenRange(int start, int length) {
+    if (length <= 0) return;
+    _insertAndMergeRange(_diskWrittenRanges, start, length, rejectOverlap: false);
   }
 
   void validateAndRecordChunk(int offset, int length) {
@@ -111,11 +170,15 @@ class _V2FileTarget {
   }
 
   void enqueueValidatedChunk(int offset, Uint8List data) {
-    if (_aborted || _finalized || data.isEmpty) return;
+    if (_aborted || _finalized || data.isEmpty) {
+      onPayloadConsumed?.call(data);
+      return;
+    }
     if (_writeError != null) {
+      onPayloadConsumed?.call(data);
       throw _writeError!;
     }
-    _coalescer.enqueue(offset, data);
+    _coalescer.enqueue(offset, data, onReplaced: onPayloadConsumed);
     _hasNewInput = true;
     _scheduleWritePump();
   }
@@ -145,6 +208,7 @@ class _V2FileTarget {
               _raf = null;
               if (_aborted) break;
               await File(partialPath).rename(targetPath);
+              await TransferResumeStore.deleteManifestOnly(partialPath);
               _finalized = true;
               onPartialFinalized(partialPath);
             }
@@ -153,75 +217,117 @@ class _V2FileTarget {
           break;
         }
 
-        if (!_dirEnsured) {
-          await ensureParentDir(p.dirname(targetPath));
-          _dirEnsured = true;
-        }
-        if (_aborted) break;
-
-        // Fast path for tiny files (<= 64 KB) whose complete payload is already
-        // in memory in one contiguous batch: write directly to targetPath
-        // without creating + renaming a .daphq-partial temp file (eliminates
-        // Android FUSE/MediaProvider rename overhead on huge node_modules trees
-        // while keeping atomic .daphq-partial -> rename for all files > 64 KB).
-        if (_raf == null &&
-            targetSize <= 64 * 1024 &&
-            batch.offset == 0 &&
-            batch.totalBytes == targetSize &&
-            _isAllBytesRecorded &&
-            _coalescer.isEmpty) {
-          final Uint8List fullBytes;
-          if (batch.parts.length == 1) {
-            fullBytes = batch.parts.first;
-          } else {
-            final builder = BytesBuilder(copy: false);
-            for (final part in batch.parts) {
-              builder.add(part);
-            }
-            fullBytes = builder.takeBytes();
+        try {
+          if (!_dirEnsured) {
+            await ensureParentDir(p.dirname(targetPath));
+            _dirEnsured = true;
           }
-          await File(targetPath).writeAsBytes(fullBytes, flush: false);
+          if (_aborted) break;
+
+          // Fast path for tiny files (<= 64 KB) whose complete payload is already
+          // in memory in one contiguous batch: write directly to targetPath
+          // without creating + renaming a .daphq-partial temp file (eliminates
+          // Android FUSE/MediaProvider rename overhead on huge node_modules trees
+          // while keeping atomic .daphq-partial -> rename for all files > 64 KB).
+          if (_raf == null &&
+              initialVerifiedOffset == 0 &&
+              targetSize <= 64 * 1024 &&
+              batch.offset == 0 &&
+              batch.totalBytes == targetSize &&
+              _isAllBytesRecorded &&
+              _coalescer.isEmpty) {
+            final Uint8List fullBytes;
+            if (batch.parts.length == 1) {
+              fullBytes = batch.parts.first;
+            } else {
+              final builder = BytesBuilder(copy: false);
+              for (final part in batch.parts) {
+                builder.add(part);
+              }
+              fullBytes = builder.takeBytes();
+            }
+            await File(targetPath).writeAsBytes(fullBytes, flush: false);
+            _writtenBytes += batch.totalBytes;
+            _recordDiskWrittenRange(batch.offset, batch.totalBytes);
+            _lastWriteCursor = batch.offset + batch.totalBytes;
+            _finalized = true;
+            onBytesWritten?.call(batch.totalBytes);
+            break;
+          }
+
+          if (_raf == null) {
+            _partialTouched = true;
+            onPartialCreated(partialPath);
+            if (initialVerifiedOffset > 0) {
+              // Guard against TOCTOU deletion/truncation between READY validation
+              // and first chunk write so we never leave a zero-filled prefix.
+              final pf = File(partialPath);
+              if (!await pf.exists()) {
+                throw FileSystemException(
+                  'Partial file missing during resume',
+                  partialPath,
+                );
+              }
+              // Preserve verified prefix [0..initialVerifiedOffset) on disk
+              // using FileMode.append (read-write without truncate) and strip
+              // any uncommitted tail bytes past initialVerifiedOffset.
+              _raf = await pf.open(mode: FileMode.append);
+              final existingLen = await _raf!.length();
+              if (existingLen < initialVerifiedOffset) {
+                throw FileSystemException(
+                  'Partial file truncated during resume',
+                  partialPath,
+                );
+              }
+              if (existingLen > initialVerifiedOffset) {
+                await _raf!.truncate(initialVerifiedOffset);
+              }
+              _lastWriteCursor = null;
+            } else {
+              await TransferResumeStore.deleteManifestOnly(partialPath);
+              _raf = await File(partialPath).open(mode: FileMode.write);
+              _lastWriteCursor = 0;
+            }
+          }
+          if (_aborted) break;
+          if (_lastWriteCursor != batch.offset) {
+            await _raf!.setPosition(batch.offset);
+          }
+          int partCursor = batch.offset;
+          for (final part in batch.parts) {
+            if (_aborted) break;
+            await _raf!.writeFrom(part);
+            _recordDiskWrittenRange(partCursor, part.length);
+            partCursor += part.length;
+          }
+          if (_aborted) break;
           _writtenBytes += batch.totalBytes;
           _lastWriteCursor = batch.offset + batch.totalBytes;
-          _finalized = true;
           onBytesWritten?.call(batch.totalBytes);
-          break;
-        }
 
-        if (_raf == null) {
-          _partialTouched = true;
-          onPartialCreated(partialPath);
-          _raf = await File(partialPath).open(mode: FileMode.write);
-          _lastWriteCursor = 0;
-        }
-        if (_aborted) break;
-        if (_lastWriteCursor != batch.offset) {
-          await _raf!.setPosition(batch.offset);
-        }
-        for (final part in batch.parts) {
-          if (_aborted) break;
-          await _raf!.writeFrom(part);
-        }
-        if (_aborted) break;
-        _writtenBytes += batch.totalBytes;
-        _lastWriteCursor = batch.offset + batch.totalBytes;
-        onBytesWritten?.call(batch.totalBytes);
-
-        // Finalize immediately in the same pass when all bytes have arrived,
-        // without calling RandomAccessFile.flush() (POSIX fsync) per file,
-        // which otherwise throttles multi-thousand tiny-file trees to <1 MB/s
-        // on Android flash storage. Atomic .daphq-partial -> rename is preserved.
-        if (_isAllBytesRecorded &&
-            _coalescer.isEmpty &&
-            _writtenBytes == targetSize &&
-            _raf != null) {
-          await _raf!.close();
-          _raf = null;
-          if (_aborted) break;
-          await File(partialPath).rename(targetPath);
-          _finalized = true;
-          onPartialFinalized(partialPath);
-          break;
+          // Finalize immediately in the same pass when all bytes have arrived,
+          // without calling RandomAccessFile.flush() (POSIX fsync) per file,
+          // which otherwise throttles multi-thousand tiny-file trees to <1 MB/s
+          // on Android flash storage. Atomic .daphq-partial -> rename is preserved.
+          if (_isAllBytesRecorded &&
+              _coalescer.isEmpty &&
+              _writtenBytes == targetSize &&
+              _raf != null) {
+            await _raf!.close();
+            _raf = null;
+            if (_aborted) break;
+            await File(partialPath).rename(targetPath);
+            await TransferResumeStore.deleteManifestOnly(partialPath);
+            _finalized = true;
+            onPartialFinalized(partialPath);
+            break;
+          }
+        } finally {
+          if (onPayloadConsumed != null) {
+            for (final part in batch.parts) {
+              onPayloadConsumed!(part);
+            }
+          }
         }
       }
     } catch (e) {
@@ -266,10 +372,10 @@ class _V2FileTarget {
     }
   }
 
-  Future<void> abortAndCleanup() async {
+  Future<void> abortAndCleanup({bool retainForResume = false}) async {
     _aborted = true;
     final bufferedBytes = _coalescer.pendingBytes;
-    _coalescer.clear();
+    _coalescer.clear(onDiscard: onPayloadConsumed);
     if (bufferedBytes > 0) {
       onBytesWritten?.call(bufferedBytes);
     }
@@ -281,21 +387,34 @@ class _V2FileTarget {
     } catch (_) {}
     _raf = null;
     if (!_finalized && (_partialTouched || _dirEnsured)) {
-      try {
-        final f = File(partialPath);
-        if (await f.exists()) {
-          await f.delete();
+      final int verifiedPrefix = flushedContiguousEnd;
+      final bool canRetain =
+          retainForResume &&
+          fingerprint != null &&
+          fingerprint!.isNotEmpty &&
+          targetSize >= resumeMinFileBytes &&
+          verifiedPrefix >= resumeMinSavedBytes &&
+          verifiedPrefix < targetSize;
+      if (canRetain) {
+        final saved = await TransferResumeStore.writeManifestAtomic(
+          partialPath: partialPath,
+          fingerprint: fingerprint!,
+          targetSize: targetSize,
+          verifiedOffset: verifiedPrefix,
+        );
+        if (saved) {
+          onPartialFinalized(partialPath);
+          return;
         }
-      } catch (_) {}
+      }
+      await TransferResumeStore.deletePartialAndManifest(partialPath);
       onPartialFinalized(partialPath);
     }
   }
 }
 
 class _V2ReceiveSession {
-  static const int maxPendingWriteBytes = 16 * 1024 * 1024;
   static const int maxActiveFilePumps = 16;
-  static const int outOfOrderFallbackBytes = 2 * 1024 * 1024;
 
   final String sessionId;
   final String? expectedPeerIp;
@@ -303,6 +422,8 @@ class _V2ReceiveSession {
   final int expectedStreams;
   final List<_V2FileTarget> fileTargets;
   final int totalExpectedBytes;
+  final ReceiverWatermarks watermarks;
+  final ReceiverPayloadBufferPool bufferPool;
   final Duration chunkTimeout;
   final bool Function() isCancelled;
   final void Function(int bytesDelta, String activeFileName) onProgress;
@@ -314,6 +435,7 @@ class _V2ReceiveSession {
   ServerSocket? fastDataServer;
   StreamSubscription<Socket>? fastDataSub;
   Future<void>? _abortFuture;
+  bool _abortRetainedForResume = false;
   int _pendingWriteBytes = 0;
   int _activeFilePumps = 0;
   int _progressTick = 0;
@@ -325,7 +447,7 @@ class _V2ReceiveSession {
   Object? _firstWorkerError;
 
   bool get shouldFallbackOutOfOrder =>
-      _pendingWriteBytes >= outOfOrderFallbackBytes;
+      _pendingWriteBytes >= watermarks.outOfOrderFallbackBytes;
 
   _V2ReceiveSession({
     required this.sessionId,
@@ -334,17 +456,25 @@ class _V2ReceiveSession {
     required this.expectedStreams,
     required this.fileTargets,
     required this.totalExpectedBytes,
+    required this.watermarks,
+    required this.bufferPool,
     required this.chunkTimeout,
     required this.isCancelled,
     required this.onProgress,
-  }) {
+    int initialReceivedBytes = 0,
+  }) : receivedBytes = initialReceivedBytes {
     // Keep _allWorkersDone observed so abort() never leaks an uncaught Zone error
     // if triggered before awaitWorkers() or during catch-block cleanup.
     _allWorkersDone.future.catchError((_) {});
+    for (final target in fileTargets) {
+      if (target.initialVerifiedOffset > 0 && !target.alreadyFinalizedOnDisk) {
+        _touchedTargets.add(target);
+      }
+    }
   }
 
   bool get _hasWriteBudget =>
-      _pendingWriteBytes < maxPendingWriteBytes &&
+      _pendingWriteBytes < watermarks.maxPendingWriteBytes &&
       _activeFilePumps < maxActiveFilePumps;
 
   void _wakeBudgetWaitersIfReady() {
@@ -426,20 +556,34 @@ class _V2ReceiveSession {
     }
     _connectedWorkers++;
     _workerSockets.add(socket);
+    reader.updateWatermarks(
+      highWaterMarkBytes: watermarks.readerHighWaterMarkBytes,
+      lowWaterMarkBytes: watermarks.readerLowWaterMarkBytes,
+    );
 
     try {
       await consumeV2WorkerFrames(
         reader: reader,
         chunkTimeout: chunkTimeout,
         isCancelled: () => aborted || isCancelled(),
+        bufferPool: bufferPool,
         onChunk: (int fileIndex, int offset, Uint8List payload) {
-          if (aborted || isCancelled()) return null;
+          if (aborted || isCancelled()) {
+            bufferPool.release(payload);
+            return null;
+          }
           if (fileIndex < 0 || fileIndex >= fileTargets.length) {
+            bufferPool.release(payload);
             throw const FormatException('Invalid fileIndex in frame');
           }
           final target = fileTargets[fileIndex];
           _touchedTargets.add(target);
-          target.validateAndRecordChunk(offset, payload.length);
+          try {
+            target.validateAndRecordChunk(offset, payload.length);
+          } catch (_) {
+            bufferPool.release(payload);
+            rethrow;
+          }
           receivedBytes += payload.length;
           if (!aborted && _firstWorkerError == null && _hasWriteBudget) {
             _pendingWriteBytes += payload.length;
@@ -450,6 +594,7 @@ class _V2ReceiveSession {
           return () async {
             await _reserveWriteBudget(payload.length);
             if (aborted || _firstWorkerError != null) {
+              bufferPool.release(payload);
               if (_firstWorkerError != null) throw _firstWorkerError!;
               return;
             }
@@ -502,29 +647,56 @@ class _V2ReceiveSession {
   }
 
   Future<void> finalizeAndVerify() async {
-    for (final target in fileTargets) {
-      if (target.targetSize == 0) continue;
-      await target.awaitPendingWrites();
-      if (!target._finalized) {
-        throw 'Transfer incomplete for ${p.basename(target.targetPath)}';
+    try {
+      for (final target in fileTargets) {
+        if (target.targetSize == 0) continue;
+        await target.awaitPendingWrites();
+        if (!target._finalized) {
+          throw 'Transfer incomplete for ${p.basename(target.targetPath)}';
+        }
       }
+      if (receivedBytes < totalExpectedBytes) {
+        throw 'Incomplete multi-stream payload ($receivedBytes / $totalExpectedBytes)';
+      }
+      completedCleanly = true;
+    } finally {
+      bufferPool.clear();
     }
-    if (receivedBytes < totalExpectedBytes) {
-      throw 'Incomplete multi-stream payload ($receivedBytes / $totalExpectedBytes)';
-    }
-    completedCleanly = true;
   }
 
-  Future<void> abort() {
+  bool get abortedForResume => _abortRetainedForResume;
+
+  Future<void> abort({bool retainForResume = false}) {
     final existing = _abortFuture;
-    if (existing != null) return existing;
+    if (existing != null) {
+      if (!retainForResume && _abortRetainedForResume) {
+        _abortRetainedForResume = false;
+        final cleanup = existing.then((_) async {
+          for (final target in _touchedTargets.toList(growable: false)) {
+            if (!target._finalized) {
+              await TransferResumeStore.deletePartialAndManifest(
+                target.partialPath,
+              );
+            }
+          }
+        });
+        _abortFuture = cleanup;
+        return cleanup;
+      }
+      return existing;
+    }
 
     // Mark aborted, reject _allWorkersDone, wake budget waiters, and destroy
     // worker sockets synchronously before any await so awaitWorkers() can
     // never race with worker teardown and complete as success ("Finishing up...").
     aborted = true;
+    _abortRetainedForResume = retainForResume;
     if (!_allWorkersDone.isCompleted) {
-      _allWorkersDone.completeError('Transfer Cancelled');
+      _allWorkersDone.completeError(
+        retainForResume
+            ? const SocketException('Connection interrupted during transfer')
+            : 'Transfer Cancelled',
+      );
     }
     for (final waiter in _budgetWaiters.toList()) {
       if (!waiter.isCompleted) waiter.complete();
@@ -544,8 +716,9 @@ class _V2ReceiveSession {
       await closeFastDataServer();
       final touched = _touchedTargets.toList(growable: false);
       for (final target in touched) {
-        await target.abortAndCleanup();
+        await target.abortAndCleanup(retainForResume: retainForResume);
       }
+      bufferPool.clear();
     }();
     _abortFuture = future;
     return future;
@@ -650,6 +823,9 @@ class ReceiverController {
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
+    int resumeMinFileBytes = daphqResumeMinFileBytes,
+    int resumeMinSavedBytes = daphqResumeMinSavedBytes,
+    Duration resumeTtl = daphqResumeDefaultTtl,
   }) async {
     _isCancelled = false;
     _cancelReason = null;
@@ -697,6 +873,13 @@ class ReceiverController {
       }
 
       onListening?.call(boundPort!);
+      unawaited(
+        TransferResumeStore.pruneExpired(
+          saveDirectory,
+          ttl: resumeTtl,
+          isActivePartial: _activePartialPaths.contains,
+        ),
+      );
       currentPhase = TransferPhase.idle;
       onUpdate(
         TransferModel(
@@ -729,6 +912,9 @@ class ReceiverController {
             onPeerReportedFrequency: onPeerReportedFrequency,
             isBusyProvider: isBusyProvider,
             maxParallelStreams: maxParallelStreams,
+            resumeMinFileBytes: resumeMinFileBytes,
+            resumeMinSavedBytes: resumeMinSavedBytes,
+            resumeTtl: resumeTtl,
           ),
         );
       }
@@ -784,6 +970,9 @@ class ReceiverController {
     Future<void>? abortSignal,
     bool Function()? isBusyProvider,
     int maxParallelStreams = 4,
+    int resumeMinFileBytes = daphqResumeMinFileBytes,
+    int resumeMinSavedBytes = daphqResumeMinSavedBytes,
+    Duration resumeTtl = daphqResumeDefaultTtl,
     void Function()? onDone,
   }) async {
     if (_hasActiveTransfer ||
@@ -962,6 +1151,9 @@ class ReceiverController {
             (directFrequencyMhz != null && directFrequencyMhz > 0),
         onPeerReportedFrequency: onPeerReportedFrequency,
         maxParallelStreams: maxParallelStreams,
+        resumeMinFileBytes: resumeMinFileBytes,
+        resumeMinSavedBytes: resumeMinSavedBytes,
+        resumeTtl: resumeTtl,
         reverseConnectTarget: (
           ip: senderIp,
           port: port,
@@ -1031,6 +1223,9 @@ class ReceiverController {
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     bool Function()? isBusyProvider,
     required int maxParallelStreams,
+    required int resumeMinFileBytes,
+    required int resumeMinSavedBytes,
+    required Duration resumeTtl,
   }) async {
     try {
       client.setOption(SocketOption.tcpNoDelay, true);
@@ -1132,6 +1327,9 @@ class ReceiverController {
         isPrivateDirectLinkForPeer: isPrivateDirectLinkForPeer,
         onPeerReportedFrequency: onPeerReportedFrequency,
         maxParallelStreams: maxParallelStreams,
+        resumeMinFileBytes: resumeMinFileBytes,
+        resumeMinSavedBytes: resumeMinSavedBytes,
+        resumeTtl: resumeTtl,
       );
     } on FormatException catch (e) {
       if (e.message == 'HEADER_TOO_LARGE') {
@@ -1266,6 +1464,9 @@ class ReceiverController {
     bool Function(String peerIp)? isPrivateDirectLinkForPeer,
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     required int maxParallelStreams,
+    required int resumeMinFileBytes,
+    required int resumeMinSavedBytes,
+    required Duration resumeTtl,
     ({
       String ip,
       int port,
@@ -1277,6 +1478,9 @@ class ReceiverController {
   }) async {
     int totalExpectedBytes = 0;
     int received = 0;
+    int totalResumedBytes = 0;
+    bool explicitRemoteCancel = false;
+    final Completer<void> remoteCancelCompleter = Completer<void>();
     String? originalName;
     final Stopwatch stopwatch = Stopwatch();
     _V2ReceiveSession? v2Session;
@@ -1436,41 +1640,6 @@ class ReceiverController {
         ),
       );
 
-      try {
-        final int? freeBytes = await freeSpaceBytesFuture;
-        if (freeBytes != null && freeBytes < totalExpectedBytes) {
-          await _sendRejectionAndClose(
-            client,
-            reason: "OUT_OF_SPACE",
-            backgroundLinger: true,
-          );
-          isRejected = true;
-          currentPhase = TransferPhase.failed;
-          final freeMb = (freeBytes / 1024 / 1024).toStringAsFixed(1);
-          onUpdate(
-            TransferModel(
-              status:
-                  "Not enough space "
-                  "(need ${(totalSizeMB).toStringAsFixed(1)} MB, "
-                  "$freeMb MB available).",
-              phase: TransferPhase.failed,
-            ),
-          );
-          return;
-        }
-      } catch (_) {}
-
-      try {
-        _prepareTargetPaths(saveDirectory, metadata);
-      } catch (_) {
-        await _sendRejectionAndClose(
-          client,
-          reason: "INVALID_PATH",
-          backgroundLinger: true,
-        );
-        rethrow;
-      }
-
       final int requestedVersion = (metadata["v"] as num?)?.toInt() ?? 1;
       final int requestedStreams =
           ((metadata["streams"] as num?)?.toInt() ?? 1).clamp(1, 4);
@@ -1481,6 +1650,108 @@ class ReceiverController {
               totalExpectedBytes > 0)
           ? requestedStreams.clamp(1, maxParallelStreams)
           : 1;
+
+      late final Set<String> resumedDirRoots;
+      try {
+        resumedDirRoots = _prepareTargetPaths(
+          saveDirectory,
+          metadata,
+          allowResume: acceptedStreams > 1,
+          resumeTtl: resumeTtl,
+        );
+      } catch (_) {
+        await _sendRejectionAndClose(
+          client,
+          reason: "INVALID_PATH",
+          backgroundLinger: true,
+        );
+        rethrow;
+      }
+
+      final Map<int, int> resumeOffsets = <int, int>{};
+      final Set<int> alreadyFinalizedIndices = <int>{};
+      if (acceptedStreams > 1 && sessionId != null) {
+        for (var i = 0; i < rawFiles.length; i++) {
+          final fileMeta = rawFiles[i];
+          final int targetSize = fileMeta["size"] as int;
+          final String? fp = fileMeta["fp"] as String?;
+          if (fp == null ||
+              fp.isEmpty ||
+              targetSize <= 0 ||
+              targetSize < resumeMinFileBytes) {
+            continue;
+          }
+          final String relPath = fileMeta["path"] as String;
+          final String savePath = _resolveContainmentCheckedPath(
+            saveDirectory,
+            relPath,
+          );
+          final segments = p.posix.split(relPath);
+          final bool inResumedRoot =
+              segments.length > 1 && resumedDirRoots.contains(segments.first);
+          if (inResumedRoot) {
+            final existingTarget = File(savePath);
+            if (await existingTarget.exists()) {
+              try {
+                if (await existingTarget.length() == targetSize) {
+                  final existingFp =
+                      await TransferResumeStore.computeFastFileFingerprint(
+                        savePath,
+                        targetSize,
+                      );
+                  if (existingFp == fp) {
+                    resumeOffsets[i] = targetSize;
+                    alreadyFinalizedIndices.add(i);
+                    totalResumedBytes += targetSize;
+                    continue;
+                  }
+                }
+              } catch (_) {}
+            }
+          }
+
+          final String partialPath = '$savePath.daphq-partial';
+          final int verifiedOffset =
+              await TransferResumeStore.readValidResumeOffset(
+                partialPath: partialPath,
+                expectedFingerprint: fp,
+                expectedTargetSize: targetSize,
+                ttl: resumeTtl,
+              );
+          if (verifiedOffset > 0 && verifiedOffset < targetSize) {
+            resumeOffsets[i] = verifiedOffset;
+            totalResumedBytes += verifiedOffset;
+          }
+        }
+      }
+      received = totalResumedBytes;
+
+      try {
+        final int? freeBytes = await freeSpaceBytesFuture;
+        final int remainingBytesNeeded =
+            (totalExpectedBytes - totalResumedBytes).clamp(0, totalExpectedBytes);
+        if (freeBytes != null && freeBytes < remainingBytesNeeded) {
+          await _sendRejectionAndClose(
+            client,
+            reason: "OUT_OF_SPACE",
+            backgroundLinger: true,
+          );
+          isRejected = true;
+          currentPhase = TransferPhase.failed;
+          final freeMb = (freeBytes / 1024 / 1024).toStringAsFixed(1);
+          final needMb = (remainingBytesNeeded / 1024 / 1024).toStringAsFixed(1);
+          onUpdate(
+            TransferModel(
+              status:
+                  "Not enough space "
+                  "(need $needMb MB, "
+                  "$freeMb MB available).",
+              phase: TransferPhase.failed,
+            ),
+          );
+          return;
+        }
+      } catch (_) {}
 
       final speedTracker = TransferSpeedTracker();
 
@@ -1525,6 +1796,23 @@ class ReceiverController {
           }
         }
 
+        int nonEmptyFileCount = 0;
+        for (final fileMeta in rawFiles) {
+          if ((fileMeta["size"] as int) > 0) {
+            nonEmptyFileCount++;
+          }
+        }
+        final bool isDesktop =
+            Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+        final watermarks = TransferTuningProfile.resolveReceiverWatermarks(
+          totalExpectedBytes: totalExpectedBytes,
+          nonEmptyFileCount: nonEmptyFileCount,
+          isDesktop: isDesktop,
+        );
+        final bufferPool = ReceiverPayloadBufferPool(
+          maxPooledBytes: watermarks.maxPendingWriteBytes,
+        );
+
         final List<_V2FileTarget> targets = <_V2FileTarget>[];
         for (var i = 0; i < rawFiles.length; i++) {
           final fileMeta = rawFiles[i];
@@ -1537,10 +1825,16 @@ class ReceiverController {
               partialPath: '$savePath.daphq-partial',
               targetPath: savePath,
               targetSize: fileMeta["size"] as int,
+              fingerprint: fileMeta["fp"] as String?,
+              initialVerifiedOffset: resumeOffsets[i] ?? 0,
+              alreadyFinalizedOnDisk: alreadyFinalizedIndices.contains(i),
+              resumeMinFileBytes: resumeMinFileBytes,
+              resumeMinSavedBytes: resumeMinSavedBytes,
               onPartialCreated: _activePartialPaths.add,
               onPartialFinalized: _activePartialPaths.remove,
               ensureParentDir: ensureV2ParentDir,
               onBytesWritten: (bytes) => v2Session?.releaseWriteBudget(bytes),
+              onPayloadConsumed: bufferPool.release,
               onPumpStarted: () => v2Session?.onPumpStarted(),
               onPumpFinished: () => v2Session?.onPumpFinished(),
               shouldFallbackOutOfOrder: () =>
@@ -1557,10 +1851,13 @@ class ReceiverController {
           expectedStreams: acceptedStreams,
           fileTargets: targets,
           totalExpectedBytes: totalExpectedBytes,
+          watermarks: watermarks,
+          bufferPool: bufferPool,
           chunkTimeout: const Duration(
             seconds: AppConstants.payloadChunkTimeoutSeconds,
           ),
           isCancelled: () => _isCancelled || _isActiveTransferCancelled,
+          initialReceivedBytes: totalResumedBytes,
           onProgress: (deltaBytes, activeFileName) {
             if (_isCancelled || _isActiveTransferCancelled) return;
             received += deltaBytes;
@@ -1600,7 +1897,11 @@ class ReceiverController {
                   return;
                 }
                 unawaited(() async {
-                  final dataReader = BufferedSocketReader(dataClient);
+                  final dataReader = BufferedSocketReader(
+                    dataClient,
+                    highWaterMarkBytes: watermarks.readerHighWaterMarkBytes,
+                    lowWaterMarkBytes: watermarks.readerLowWaterMarkBytes,
+                  );
                   try {
                     final headerResult = await dataReader.readJsonHeader(
                       maxHeaderBytes: 64 * 1024,
@@ -1686,6 +1987,11 @@ class ReceiverController {
             'Transfer Cancelled';
       }
       final int? readyFastDataPort = v2Session?.fastDataServer?.port;
+      final Map<String, int>? readyResumeOffsets = resumeOffsets.isEmpty
+          ? null
+          : <String, int>{
+              for (final e in resumeOffsets.entries) e.key.toString(): e.value,
+            };
       try {
         client.write(
           '${jsonEncode({
@@ -1696,6 +2002,7 @@ class ReceiverController {
               "dataPort": readyFastDataPort,
             if (readyDataToken != null && readyDataToken.isNotEmpty)
               "dataToken": readyDataToken,
+            "resumeOffsets": ?readyResumeOffsets,
             if (readyFreqMhz != null && readyFreqMhz > 0) "freqMhz": readyFreqMhz,
             if (requestedVersion >= 2 && localIdentity != null)
               "receiverPeerId": localIdentity.peerId,
@@ -1708,6 +2015,20 @@ class ReceiverController {
         );
         await client.flush();
         stopwatch.start();
+        if (totalResumedBytes > 0) {
+          onUpdate(
+            TransferModel(
+              transferred: received / 1024 / 1024,
+              totalSize: totalSizeMB,
+              progress: totalExpectedBytes > 0
+                  ? received / totalExpectedBytes
+                  : 0.0,
+              fileName: originalName ?? "",
+              status: "Receiving files...",
+              phase: TransferPhase.receiving,
+            ),
+          );
+        }
       } catch (_) {
         throw "Sender disconnected before starting.";
       }
@@ -1790,7 +2111,13 @@ class ReceiverController {
                 workerSocket = null;
                 await activeV2.runWorkerConnection(
                   socket: sock,
-                  reader: BufferedSocketReader(sock),
+                  reader: BufferedSocketReader(
+                    sock,
+                    highWaterMarkBytes:
+                        activeV2.watermarks.readerHighWaterMarkBytes,
+                    lowWaterMarkBytes:
+                        activeV2.watermarks.readerLowWaterMarkBytes,
+                  ),
                 );
               } catch (e) {
                 try {
@@ -1798,7 +2125,7 @@ class ReceiverController {
                 } catch (_) {}
                 if (!activeV2.aborted && !activeV2.completedCleanly) {
                   if (_isCancelled || _isActiveTransferCancelled) {
-                    await activeV2.abort();
+                    await activeV2.abort(retainForResume: false);
                   } else {
                     activeV2.notifyWriteError(e);
                   }
@@ -1815,7 +2142,11 @@ class ReceiverController {
               try {
                 final decoded = jsonDecode(line);
                 if (decoded is Map && decoded["status"] == "REJECTED") {
-                  unawaited(activeV2.abort());
+                  explicitRemoteCancel = true;
+                  if (!remoteCancelCompleter.isCompleted) {
+                    remoteCancelCompleter.complete();
+                  }
+                  unawaited(activeV2.abort(retainForResume: false));
                 }
               } catch (_) {}
             },
@@ -1823,15 +2154,25 @@ class ReceiverController {
               if (!activeV2.completedCleanly) {
                 if (!_isCancelled &&
                     !_isActiveTransferCancelled &&
+                    !explicitRemoteCancel &&
                     err is SocketException) {
                   activeV2.notifyWriteError(err);
                 }
-                unawaited(activeV2.abort());
+                final bool retain =
+                    !_isCancelled &&
+                    !_isActiveTransferCancelled &&
+                    !explicitRemoteCancel &&
+                    (err is SocketException || err is TimeoutException);
+                unawaited(activeV2.abort(retainForResume: retain));
               }
             },
             onDone: () {
               if (!activeV2.completedCleanly) {
-                unawaited(activeV2.abort());
+                final bool retain =
+                    !_isCancelled &&
+                    !_isActiveTransferCancelled &&
+                    !explicitRemoteCancel;
+                unawaited(activeV2.abort(retainForResume: retain));
               }
             },
           ),
@@ -1847,6 +2188,12 @@ class ReceiverController {
             !_isActiveTransferCancelled &&
             v2Session.firstWorkerError is SocketException) {
           throw v2Session.firstWorkerError!;
+        }
+        if (!_isCancelled &&
+            !_isActiveTransferCancelled &&
+            !explicitRemoteCancel &&
+            v2Session.abortedForResume) {
+          throw const SocketException('Connection interrupted during transfer');
         }
         if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
           throw _activeTransferCancelReason ??
@@ -1886,6 +2233,12 @@ class ReceiverController {
             !_isActiveTransferCancelled &&
             v2Session.firstWorkerError is SocketException) {
           throw v2Session.firstWorkerError!;
+        }
+        if (!_isCancelled &&
+            !_isActiveTransferCancelled &&
+            !explicitRemoteCancel &&
+            v2Session.abortedForResume) {
+          throw const SocketException('Connection interrupted during transfer');
         }
         if (_isCancelled || _isActiveTransferCancelled || v2Session.aborted) {
           throw _activeTransferCancelReason ??
@@ -2232,8 +2585,11 @@ class ReceiverController {
 
       stopwatch.stop();
       final double finalMB = received / 1024 / 1024;
+      final double newlyReceivedMB =
+          ((received - totalResumedBytes).clamp(0, received)) / 1024 / 1024;
       final double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-      final double avgSpeed = elapsedSec > 0.001 ? (finalMB / elapsedSec) : 0.0;
+      final double avgSpeed =
+          elapsedSec > 0.001 ? (newlyReceivedMB / elapsedSec) : 0.0;
       currentPhase = TransferPhase.done;
 
       onUpdate(
@@ -2260,10 +2616,36 @@ class ReceiverController {
       );
     } catch (e) {
       if (v2Session != null && !v2Session.completedCleanly) {
-        await v2Session.abort();
+        // Give an in-flight control-channel REJECTED (explicit sender cancel)
+        // up to 60 ms to arrive before deciding whether to retain partials for
+        // resume after ANY worker/control SocketException (including FIN
+        // mid-frame / pre-EOF / Winsock 10053, not only 104/10054).
+        if (!_isCancelled &&
+            !_isActiveTransferCancelled &&
+            !explicitRemoteCancel &&
+            e is SocketException) {
+          try {
+            await remoteCancelCompleter.future.timeout(
+              const Duration(milliseconds: 60),
+            );
+          } catch (_) {}
+        }
+        final bool isNetworkDrop =
+            e is SocketException ||
+            e is TimeoutException ||
+            e == "Sender disconnected before starting.";
+        final bool retainForResume =
+            !_isCancelled &&
+            !_isActiveTransferCancelled &&
+            !explicitRemoteCancel &&
+            isNetworkDrop;
+        await v2Session.abort(retainForResume: retainForResume);
       }
 
-      if (_isCancelled || _isActiveTransferCancelled || e is TimeoutException) {
+      if (_isCancelled ||
+          _isActiveTransferCancelled ||
+          explicitRemoteCancel ||
+          e is TimeoutException) {
         currentPhase = TransferPhase.cancelled;
       } else if (e is SocketException) {
         currentPhase = isSocketPeerReset(e)
@@ -2291,6 +2673,19 @@ class ReceiverController {
         onUpdate(
           TransferModel(
             status: _activeTransferCancelReason ?? "Transfer Cancelled.",
+            transferred: received / 1024 / 1024,
+            totalSize: totalExpectedBytes / 1024 / 1024,
+            progress:
+                totalExpectedBytes > 0 ? received / totalExpectedBytes : 0.0,
+            fileName: originalName ?? "",
+            phase: TransferPhase.cancelled,
+          ),
+        );
+      } else if (explicitRemoteCancel) {
+        onUpdate(
+          TransferModel(
+            status:
+                "Transfer cancelled by ${_currentSenderDeviceName ?? 'the other device'}.",
             transferred: received / 1024 / 1024,
             totalSize: totalExpectedBytes / 1024 / 1024,
             progress:
@@ -2351,7 +2746,16 @@ class ReceiverController {
           _activeSink = null;
         }
         if (v2Session != null && !v2Session.completedCleanly) {
-          await v2Session.abort();
+          if (!v2Session.aborted) {
+            await v2Session.abort(retainForResume: false);
+          } else {
+            await v2Session.abort(
+              retainForResume:
+                  !_isCancelled &&
+                  !_isActiveTransferCancelled &&
+                  !explicitRemoteCancel,
+            );
+          }
         }
         if (closeFutures.isNotEmpty) {
           await Future.wait(
@@ -2560,14 +2964,17 @@ class ReceiverController {
     return savePath;
   }
 
-  static void _prepareTargetPaths(
+  static Set<String> _prepareTargetPaths(
     String saveDirectory,
-    Map<String, dynamic> metadata,
-  ) {
+    Map<String, dynamic> metadata, {
+    bool allowResume = true,
+    Duration resumeTtl = daphqResumeDefaultTtl,
+  }) {
+    final Set<String> resumedDirRoots = <String>{};
     final List<dynamic> files = metadata["files"] as List<dynamic>;
     final List<dynamic>? rawEmptyDirs = metadata["emptyDirs"] as List<dynamic>?;
     final bool hasEmptyDirs = rawEmptyDirs != null && rawEmptyDirs.isNotEmpty;
-    if (files.isEmpty && !hasEmptyDirs) return;
+    if (files.isEmpty && !hasEmptyDirs) return resumedDirRoots;
 
     final String? originalName = metadata["fileName"]?.toString();
     final bool isFolder = metadata["isFolder"] == true;
@@ -2582,16 +2989,87 @@ class ReceiverController {
               ? _sanitizeFileName(originalName)
               : p.posix.split(safeRel).first;
       files[0]["path"] = _generateUniquePath(saveDirectory, sanitizedRoot);
-      return;
+      return resumedDirRoots;
     }
 
     final Map<String, String> dirRootRemap = {};
     final Set<String> reservedLower = {};
     final List<List<String>> parsedSegments = [];
+    final Map<String, List<({List<String> segments, int size, String fp})>>
+        fingerprintedByRawRoot =
+        <String, List<({List<String> segments, int size, String fp})>>{};
+
+    for (final fMeta in files) {
+      final safeRel = safeRelativePath(fMeta["path"] as String);
+      if (safeRel == null) {
+        throw "Security: rejected an unsafe path in the transfer metadata.";
+      }
+      final segments = p.posix.split(safeRel);
+      parsedSegments.add(segments);
+      if (segments.length > 1) {
+        final fp = fMeta["fp"] as String?;
+        final size = (fMeta["size"] as num?)?.toInt() ?? 0;
+        if (fp != null && fp.isNotEmpty && size > 0) {
+          fingerprintedByRawRoot
+              .putIfAbsent(segments.first, () => [])
+              .add((segments: segments, size: size, fp: fp));
+        }
+      }
+    }
+
+    String? findResumableDirRoot(String rawRoot) {
+      if (!allowResume) return null;
+      final candidates = fingerprintedByRawRoot[rawRoot];
+      if (candidates == null || candidates.isEmpty) return null;
+
+      bool rootMatchesManifest(String candidateRoot) {
+        if (reservedLower.contains(candidateRoot.toLowerCase())) return false;
+        final rootDir = Directory(p.join(saveDirectory, candidateRoot));
+        if (!rootDir.existsSync()) return false;
+        for (final item in candidates) {
+          final relUnderCandidate = <String>[
+            candidateRoot,
+            ...item.segments.sublist(1),
+          ].join('/');
+          final targetPath = p.join(saveDirectory, relUnderCandidate);
+          final partialPath = '$targetPath.daphq-partial';
+          if (TransferResumeStore.hasMatchingManifestSync(
+            partialPath: partialPath,
+            expectedFingerprint: item.fp,
+            expectedTargetSize: item.size,
+            ttl: resumeTtl,
+          )) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      if (rootMatchesManifest(rawRoot)) return rawRoot;
+      final String extension = p.posix.extension(rawRoot);
+      final String base = p.posix.basenameWithoutExtension(rawRoot);
+      for (int counter = 1; counter <= 16; counter++) {
+        final candidate = '$base ($counter)$extension';
+        final checkPath = p.join(saveDirectory, candidate);
+        if (!Directory(checkPath).existsSync() &&
+            !File(checkPath).existsSync()) {
+          break;
+        }
+        if (rootMatchesManifest(candidate)) return candidate;
+      }
+      return null;
+    }
 
     String remapDirRoot(String rawRoot) {
       final existing = dirRootRemap[rawRoot];
       if (existing != null) return existing;
+      final resumableRoot = findResumableDirRoot(rawRoot);
+      if (resumableRoot != null) {
+        dirRootRemap[rawRoot] = resumableRoot;
+        reservedLower.add(resumableRoot.toLowerCase());
+        resumedDirRoots.add(resumableRoot);
+        return resumableRoot;
+      }
       final String uniqueRoot = _generateUniquePath(
         saveDirectory,
         rawRoot,
@@ -2612,13 +3090,7 @@ class ReceiverController {
       return uniqueName;
     }
 
-    for (final fMeta in files) {
-      final safeRel = safeRelativePath(fMeta["path"] as String);
-      if (safeRel == null) {
-        throw "Security: rejected an unsafe path in the transfer metadata.";
-      }
-      final segments = p.posix.split(safeRel);
-      parsedSegments.add(segments);
+    for (final segments in parsedSegments) {
       if (segments.length > 1) {
         remapDirRoot(segments.first);
       }
@@ -2687,6 +3159,7 @@ class ReceiverController {
       }
       metadata["emptyDirs"] = sanitizedEmptyDirs;
     }
+    return resumedDirRoots;
   }
 
   /// Sends the final `{"s":"d"}` acknowledgment and closes TLS/TCP cleanly.
@@ -2864,7 +3337,7 @@ class ReceiverController {
       unawaited(rejection);
     }
 
-    unawaited(_activeV2Session?.abort());
+    unawaited(_activeV2Session?.abort(retainForResume: false));
 
     unawaited(_activeClientReader?.cancel());
     _activeClientReader = null;
