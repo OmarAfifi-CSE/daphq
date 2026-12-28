@@ -541,6 +541,20 @@ struct DirectFabricPlugin::Impl : public std::enable_shared_from_this<Impl> {
     map[EncodableValue("missingBlePermission")] = EncodableValue(false);
     map[EncodableValue("locationServiceEnabled")] =
         EncodableValue(caps.location_service_enabled != 0);
+    const char* lan_kind = "unknown";
+    if (caps.lan_interface_kind == 2) {
+      lan_kind = "ethernet";
+    } else if (caps.lan_interface_kind == 1) {
+      lan_kind = "wifi";
+    }
+    map[EncodableValue("lanInterfaceKind")] =
+        EncodableValue(std::string(lan_kind));
+    map[EncodableValue("lanLinkSpeedMbps")] =
+        EncodableValue(caps.lan_link_speed_mbps);
+    map[EncodableValue("lanFrequencyMhz")] =
+        EncodableValue(caps.lan_frequency_mhz);
+    map[EncodableValue("lanWifiGeneration")] =
+        EncodableValue(caps.lan_wifi_generation);
     return map;
   }
 

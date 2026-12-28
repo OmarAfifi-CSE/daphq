@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -287,7 +288,7 @@ int QueryConnectedChannelFrequencyMhz(HANDLE wlan, const GUID& iface_guid) {
             &iface_guid,
             ssid.uSSIDLength > 0 ? &ssid : nullptr,
             attrs->wlanAssociationAttributes.dot11BssType,
-            FALSE,
+            attrs->wlanSecurityAttributes.bSecurityEnabled,
             nullptr,
             &bss_list) == ERROR_SUCCESS &&
         bss_list != nullptr) {
@@ -632,6 +633,307 @@ std::string DeriveStableDirectPsk(const std::string& clean_tag) {
   return out;
 }
 
+int LanSpeedTierBucket(int mbps) {
+  if (mbps <= 0) return 0;
+  if (mbps < 1000) return 1;
+  if (mbps < 1200) return 2;
+  if (mbps < 2400) return 3;
+  return 4;
+}
+
+int LanBandBucket(int freq_mhz) {
+  if (freq_mhz >= 5925) return 6;
+  if (freq_mhz >= 4900) return 5;
+  if (freq_mhz >= 2400) return 2;
+  return 0;
+}
+
+bool IsVirtualWindowsAdapterName(const std::wstring& raw_name) {
+  std::wstring lower;
+  lower.reserve(raw_name.size());
+  for (wchar_t ch : raw_name) {
+    lower.push_back(static_cast<wchar_t>(std::towlower(ch)));
+  }
+  static constexpr const wchar_t* kVirtualTokens[] = {
+      L"vbox",          L"vmware",       L"wsl",         L"veth",
+      L"vethernet",     L"virtual",      L"hyper-v",     L"default switch",
+      L"bluetooth",     L"tunnel",       L"loopback",    L"host-only",
+      L"npcap",         L"wan miniport", L"teredo",      L"isatap",
+      L"vmnet",         L"docker",       L"tap-windows", L"utun",
+      L"tailscale",     L"zerotier",     L"wireguard",   L"wintun",
+      L"nordlynx",      L"mullvad",      L"openvpn",     L"wi-fi direct",
+      L"direct virtual", L"vpn",         L"radmin",      L"softether",
+      L"hamachi",       L"proton",       L"rndis",       L"local area connection*",
+  };
+  for (const wchar_t* tok : kVirtualTokens) {
+    if (lower.find(tok) != std::wstring::npos) return true;
+  }
+  return false;
+}
+
+int QueryBssCenterFrequencyMhz(
+    HANDLE wlan,
+    const GUID& iface_guid,
+    const WLAN_CONNECTION_ATTRIBUTES& attrs) {
+  if (!wlan) return 0;
+  DOT11_SSID ssid = attrs.wlanAssociationAttributes.dot11Ssid;
+  PWLAN_BSS_LIST bss_list = nullptr;
+  if (::WlanGetNetworkBssList(
+          wlan,
+          &iface_guid,
+          ssid.uSSIDLength > 0 ? &ssid : nullptr,
+          attrs.wlanAssociationAttributes.dot11BssType,
+          attrs.wlanSecurityAttributes.bSecurityEnabled,
+          nullptr,
+          &bss_list) != ERROR_SUCCESS ||
+      bss_list == nullptr) {
+    return 0;
+  }
+  // Require exact BSSID match so tri-band Smart-Connect routers sharing an
+  // SSID across 2.4/5/6 GHz never return another radio's frequency.
+  int freq_mhz = 0;
+  for (DWORD i = 0; i < bss_list->dwNumberOfItems; ++i) {
+    const WLAN_BSS_ENTRY& bss = bss_list->wlanBssEntries[i];
+    if (bss.ulChCenterFrequency == 0) continue;
+    if (std::memcmp(
+            bss.dot11Bssid,
+            attrs.wlanAssociationAttributes.dot11Bssid,
+            sizeof(DOT11_MAC_ADDRESS)) == 0) {
+      freq_mhz = static_cast<int>(bss.ulChCenterFrequency / 1000);
+      break;
+    }
+  }
+  ::WlanFreeMemory(bss_list);
+  return freq_mhz;
+}
+
+void ProbeActiveLanMetrics(
+    int* out_kind,
+    int* out_mbps,
+    int* out_freq_mhz,
+    int* out_wifi_gen) {
+  *out_kind = 0;
+  *out_mbps = 0;
+  *out_freq_mhz = 0;
+  *out_wifi_gen = 0;
+
+  ULONG buf_len = 24 * 1024;
+  std::vector<uint8_t> buffer(buf_len);
+  auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+  ULONG ret = ::GetAdaptersAddresses(
+      AF_INET,
+      GAA_FLAG_INCLUDE_GATEWAYS,
+      nullptr,
+      addrs,
+      &buf_len);
+  if (ret == ERROR_BUFFER_OVERFLOW) {
+    buffer.resize(buf_len);
+    addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    ret = ::GetAdaptersAddresses(
+        AF_INET,
+        GAA_FLAG_INCLUDE_GATEWAYS,
+        nullptr,
+        addrs,
+        &buf_len);
+  }
+  if (ret != NO_ERROR) return;
+
+  bool found_eth_gw = false;
+  int best_eth_gw_mbps = 0;
+  bool found_eth_any = false;
+  int best_eth_any_mbps = 0;
+
+  bool found_wifi_gw = false;
+  GUID wifi_gw_guid{};
+  bool found_wifi_any = false;
+  GUID wifi_any_guid{};
+
+  for (auto* a = addrs; a != nullptr; a = a->Next) {
+    if (a->OperStatus != IfOperStatusUp) continue;
+    if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) {
+      continue;
+    }
+
+    // Locale-independent NDIS check: reject software/virtual VPN adapters even
+    // on non-English Windows where Description/FriendlyName are localized.
+    MIB_IF_ROW2 if_row{};
+    if_row.InterfaceLuid = a->Luid;
+    if (::GetIfEntry2(&if_row) == NO_ERROR &&
+        !if_row.InterfaceAndOperStatusFlags.HardwareInterface) {
+      continue;
+    }
+
+    const std::wstring desc = a->Description ? a->Description : L"";
+    const std::wstring friendly = a->FriendlyName ? a->FriendlyName : L"";
+    if (IsVirtualWindowsAdapterName(desc) ||
+        IsVirtualWindowsAdapterName(friendly)) {
+      continue;
+    }
+
+    bool has_usable_router_ipv4 = false;
+    for (auto* uc = a->FirstUnicastAddress; uc != nullptr; uc = uc->Next) {
+      if (uc->Address.lpSockaddr &&
+          uc->Address.lpSockaddr->sa_family == AF_INET) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(uc->Address.lpSockaddr);
+        char ip_buf[INET_ADDRSTRLEN]{};
+        ::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf));
+        std::string ip(ip_buf);
+        if (ip.empty() || ip == "0.0.0.0" || ip.rfind("127.", 0) == 0 ||
+            ip.rfind("169.254.", 0) == 0 || ip.rfind("192.168.137.", 0) == 0 ||
+            ip.rfind("192.168.49.", 0) == 0 || ip.rfind("192.168.43.", 0) == 0 ||
+            ip.rfind("172.20.10.", 0) == 0) {
+          continue;
+        }
+        has_usable_router_ipv4 = true;
+        break;
+      }
+    }
+    if (!has_usable_router_ipv4) continue;
+
+    bool has_gw = false;
+    for (auto* gw = a->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+      if (gw->Address.lpSockaddr &&
+          gw->Address.lpSockaddr->sa_family == AF_INET) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(gw->Address.lpSockaddr);
+        if (sin->sin_addr.S_un.S_addr != 0) {
+          has_gw = true;
+          break;
+        }
+      }
+    }
+
+    if (a->IfType == IF_TYPE_ETHERNET_CSMACD) {
+      constexpr ULONG64 kUnknownSpeed = ~static_cast<ULONG64>(0);
+      const ULONG64 tx =
+          (a->TransmitLinkSpeed != kUnknownSpeed) ? a->TransmitLinkSpeed : 0;
+      const ULONG64 rx =
+          (a->ReceiveLinkSpeed != kUnknownSpeed) ? a->ReceiveLinkSpeed : 0;
+      const ULONG64 eff =
+          (tx > 0 && rx > 0) ? (std::min)(tx, rx) : (std::max)(tx, rx);
+      const ULONG64 mbps64 = eff / 1000000ULL;
+      if (mbps64 > 0ULL && mbps64 <= 100000ULL) {
+        const int mbps = static_cast<int>(mbps64);
+        if (has_gw && (!found_eth_gw || mbps > best_eth_gw_mbps)) {
+          found_eth_gw = true;
+          best_eth_gw_mbps = mbps;
+        }
+        if (!found_eth_any || mbps > best_eth_any_mbps) {
+          found_eth_any = true;
+          best_eth_any_mbps = mbps;
+        }
+      }
+    } else if (a->IfType == IF_TYPE_IEEE80211 && a->AdapterName != nullptr) {
+      std::wstring wname = Utf8ToWide(std::string(a->AdapterName));
+      GUID parsed{};
+      if (SUCCEEDED(::CLSIDFromString(wname.c_str(), &parsed))) {
+        if (has_gw && !found_wifi_gw) {
+          found_wifi_gw = true;
+          wifi_gw_guid = parsed;
+        }
+        if (!found_wifi_any) {
+          found_wifi_any = true;
+          wifi_any_guid = parsed;
+        }
+      }
+    }
+  }
+
+  if (found_eth_gw) {
+    *out_kind = 2;
+    *out_mbps = best_eth_gw_mbps;
+    return;
+  }
+  if (found_eth_any && !found_wifi_gw) {
+    *out_kind = 2;
+    *out_mbps = best_eth_any_mbps;
+    return;
+  }
+
+  if (!found_wifi_gw && !found_wifi_any) return;
+  const GUID target_guid = found_wifi_gw ? wifi_gw_guid : wifi_any_guid;
+
+  HANDLE wlan = nullptr;
+  DWORD negotiated = 0;
+  if (::WlanOpenHandle(2, nullptr, &negotiated, &wlan) != ERROR_SUCCESS ||
+      !wlan) {
+    return;
+  }
+
+  DWORD data_size = 0;
+  PWLAN_CONNECTION_ATTRIBUTES conn_attrs = nullptr;
+  const DWORD qres = ::WlanQueryInterface(
+      wlan,
+      &target_guid,
+      wlan_intf_opcode_current_connection,
+      nullptr,
+      &data_size,
+      reinterpret_cast<PVOID*>(&conn_attrs),
+      nullptr);
+  if (qres == ERROR_SUCCESS && conn_attrs != nullptr &&
+      data_size >= sizeof(WLAN_CONNECTION_ATTRIBUTES) &&
+      conn_attrs->isState == wlan_interface_state_connected) {
+    const std::wstring profile(conn_attrs->strProfileName);
+    const auto& raw_ssid = conn_attrs->wlanAssociationAttributes.dot11Ssid;
+    const size_t ssid_len = (std::min)(
+        static_cast<size_t>(raw_ssid.uSSIDLength),
+        static_cast<size_t>(DOT11_SSID_MAX_LENGTH));
+    const std::string ssid_str(
+        reinterpret_cast<const char*>(raw_ssid.ucSSID),
+        ssid_len);
+    const bool is_direct_temp =
+        conn_attrs->wlanConnectionMode ==
+            wlan_connection_mode_temporary_profile ||
+        profile.rfind(L"DIRECT-", 0) == 0 ||
+        profile.rfind(L"AndroidShare_", 0) == 0 ||
+        ssid_str.rfind("DIRECT-", 0) == 0 ||
+        ssid_str.rfind("AndroidShare_", 0) == 0;
+    if (!is_direct_temp) {
+      const ULONG tx_kbps = conn_attrs->wlanAssociationAttributes.ulTxRate;
+      const ULONG rx_kbps = conn_attrs->wlanAssociationAttributes.ulRxRate;
+      const ULONG eff_kbps = (tx_kbps > 0 && rx_kbps > 0)
+                                 ? (std::min)(tx_kbps, rx_kbps)
+                                 : (std::max)(tx_kbps, rx_kbps);
+      const ULONG mbps_ul = eff_kbps / 1000UL;
+      int wifi_gen = 0;
+      const int phy_val =
+          static_cast<int>(conn_attrs->wlanAssociationAttributes.dot11PhyType);
+      if (phy_val == 7) {
+        wifi_gen = 4;  // 802.11n (HT)
+      } else if (phy_val == 8) {
+        wifi_gen = 5;  // 802.11ac (VHT)
+      } else if (phy_val == 10) {
+        wifi_gen = 6;  // 802.11ax (HE / Wi-Fi 6 / 6E)
+      } else if (phy_val == 11) {
+        wifi_gen = 7;  // 802.11be (EHT / Wi-Fi 7)
+      }
+
+      // Prefer exact-BSSID BSS center frequency first so 6 GHz channels
+      // (e.g. ch 5 = 5975 MHz) are never misclassified as 2.4 GHz.
+      int freq_mhz = QueryBssCenterFrequencyMhz(wlan, target_guid, *conn_attrs);
+      if (freq_mhz <= 0) {
+        const int ch_freq = QueryConnectedChannelFrequencyMhz(wlan, target_guid);
+        // On Wi-Fi 6/7 (HE/EHT), raw channel numbers 1..13 can collide between
+        // 2.4 GHz and 6 GHz; only accept unambiguous >= 4900 MHz fallback when
+        // BSS lookup missed, keeping ambiguous channels 0 (fail-safe).
+        if (wifi_gen < 6 || ch_freq >= 4900) {
+          freq_mhz = ch_freq;
+        }
+      }
+
+      if (mbps_ul > 0UL && mbps_ul <= 100000UL) {
+        *out_kind = 1;
+        *out_mbps = static_cast<int>(mbps_ul);
+        *out_freq_mhz = freq_mhz;
+        *out_wifi_gen = wifi_gen;
+      }
+    }
+  }
+  if (conn_attrs != nullptr) {
+    ::WlanFreeMemory(conn_attrs);
+  }
+  ::WlanCloseHandle(wlan, nullptr);
+}
+
 bool CapsEqual(const DaphqRadioCapabilities& a, const DaphqRadioCapabilities& b) {
   return a.has_wifi == b.has_wifi &&
          a.has_ble == b.has_ble &&
@@ -640,7 +942,13 @@ bool CapsEqual(const DaphqRadioCapabilities& a, const DaphqRadioCapabilities& b)
          a.bluetooth_hardware_present == b.bluetooth_hardware_present &&
          a.bluetooth_enabled == b.bluetooth_enabled &&
          a.can_host_direct_5g == b.can_host_direct_5g &&
-         a.location_service_enabled == b.location_service_enabled;
+         a.location_service_enabled == b.location_service_enabled &&
+         a.lan_interface_kind == b.lan_interface_kind &&
+         a.lan_wifi_generation == b.lan_wifi_generation &&
+         LanBandBucket(a.lan_frequency_mhz) ==
+             LanBandBucket(b.lan_frequency_mhz) &&
+         LanSpeedTierBucket(a.lan_link_speed_mbps) ==
+             LanSpeedTierBucket(b.lan_link_speed_mbps);
 }
 
 bool QueryConnectedProfileInfo(
@@ -956,6 +1264,12 @@ DaphqRadioCapabilities ProbeWinRadioCapabilities(bool force_wlan_refresh = true)
     caps.bluetooth_hardware_present = bt_hw ? 1 : 0;
     caps.bluetooth_enabled = (bt_hw && bt_on) ? 1 : 0;
     caps.has_ble = (adapter_ble_supported && bt_on) ? 1 : 0;
+
+    ProbeActiveLanMetrics(
+        &caps.lan_interface_kind,
+        &caps.lan_link_speed_mbps,
+        &caps.lan_frequency_mhz,
+        &caps.lan_wifi_generation);
   } catch (...) {}
 
   return caps;

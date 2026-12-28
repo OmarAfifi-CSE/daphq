@@ -168,6 +168,47 @@ class DirectFabricHandler(
     private val hostSessionSeq = AtomicLong(0)
     private val lohsLock = Any()
     private var activeLohsReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    @Volatile
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastEmittedLanSignature: String? = null
+    private val lanChangeEmitRunnable = Runnable {
+        val caps = buildCapabilities()
+        val sig = buildLanRadioSignature(caps)
+        if (sig != lastEmittedLanSignature) {
+            lastEmittedLanSignature = sig
+            val event = HashMap<String, Any?>()
+            event["type"] = "radioState"
+            event.putAll(caps)
+            emitEvent(event)
+        }
+    }
+
+    private fun buildLanRadioSignature(caps: Map<String, Any>): String {
+        val kind = caps["lanInterfaceKind"]?.toString() ?: "unknown"
+        val mbps = (caps["lanLinkSpeedMbps"] as? Number)?.toInt() ?: 0
+        val freq = (caps["lanFrequencyMhz"] as? Number)?.toInt() ?: 0
+        val gen = (caps["lanWifiGeneration"] as? Number)?.toInt() ?: 0
+        val speedBucket = when {
+            mbps <= 0 -> 0
+            mbps < 1000 -> 1
+            mbps < 1200 -> 2
+            mbps < 2400 -> 3
+            else -> 4
+        }
+        val bandBucket = when {
+            freq >= 5925 -> 6
+            freq >= 4900 -> 5
+            freq >= 2400 -> 2
+            else -> 0
+        }
+        return "${caps["hasWifi"]}|${caps["hasBle"]}|${caps["canHostDirect5g"]}|$kind|$speedBucket|$bandBucket|$gen"
+    }
+
+    private fun scheduleDebouncedLanStateEmit() {
+        mainHandler.removeCallbacks(lanChangeEmitRunnable)
+        mainHandler.postDelayed(lanChangeEmitRunnable, 400L)
+    }
 
     init {
         try {
@@ -197,6 +238,41 @@ class DirectFabricHandler(
             )
             radioReceiverRegistered = true
         } catch (_: Throwable) {}
+
+        // Observe router Wi-Fi association, band roam (2.4 <-> 5 <-> 6 GHz),
+        // and USB-C Ethernet plug/unplug so lanLink telemetry never goes stale.
+        val cm = connectivityManager
+        if (cm != null && defaultNetworkCallback == null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+        ) {
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scheduleDebouncedLanStateEmit()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) {
+                    scheduleDebouncedLanStateEmit()
+                }
+
+                override fun onLinkPropertiesChanged(
+                    network: Network,
+                    linkProperties: LinkProperties,
+                ) {
+                    scheduleDebouncedLanStateEmit()
+                }
+
+                override fun onLost(network: Network) {
+                    scheduleDebouncedLanStateEmit()
+                }
+            }
+            try {
+                cm.registerDefaultNetworkCallback(cb)
+                defaultNetworkCallback = cb
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun initP2pChannel() {
@@ -342,19 +418,140 @@ class DirectFabricHandler(
         val effectiveHasWifi = wifiEnabled && !missingWifiPerm && wifiLocationOk
         val effectiveHasBle = bluetoothEnabled && !missingBlePerm && bleLocationOk
         val canHost5g = effectiveHasWifi && resolveCanHostDirect5g(hasP2pFeature)
+        val lanMetrics = probeActiveLanMetrics()
 
-        return mapOf(
-            "hasWifi" to effectiveHasWifi,
-            "hasBle" to effectiveHasBle,
-            "canHostDirect5g" to canHost5g,
-            "wifiHardwarePresent" to hasWifiHardware,
-            "bluetoothHardwarePresent" to bluetoothHardware,
-            "wifiEnabled" to wifiEnabled,
-            "bluetoothEnabled" to bluetoothEnabled,
-            "missingWifiPermission" to missingWifiPerm,
-            "missingBlePermission" to missingBlePerm,
-            "locationServiceEnabled" to wifiLocationOk,
+        return HashMap<String, Any>().apply {
+            put("hasWifi", effectiveHasWifi)
+            put("hasBle", effectiveHasBle)
+            put("canHostDirect5g", canHost5g)
+            put("wifiHardwarePresent", hasWifiHardware)
+            put("bluetoothHardwarePresent", bluetoothHardware)
+            put("wifiEnabled", wifiEnabled)
+            put("bluetoothEnabled", bluetoothEnabled)
+            put("missingWifiPermission", missingWifiPerm)
+            put("missingBlePermission", missingBlePerm)
+            put("locationServiceEnabled", wifiLocationOk)
+            putAll(lanMetrics)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private fun probeActiveLanMetrics(): Map<String, Any> {
+        val unknown = mapOf<String, Any>(
+            "lanInterfaceKind" to "unknown",
+            "lanLinkSpeedMbps" to 0,
+            "lanFrequencyMhz" to 0,
+            "lanWifiGeneration" to 0,
         )
+        val isJoinedDirect = synchronized(networkLock) {
+            activeNetworkCallback != null || legacyWifiNetId != -1
+        }
+        if (isJoinedDirect) return unknown
+
+        val cm = connectivityManager ?: return unknown
+        return try {
+            val activeNet = cm.activeNetwork ?: return unknown
+            val nc = cm.getNetworkCapabilities(activeNet) ?: return unknown
+            val linkProps = cm.getLinkProperties(activeNet)
+
+            // Reject temporary Direct P2P / Mobile Hotspot subnets even on
+            // Android 13+ where WifiInfo.ssid is redacted to "<unknown ssid>".
+            val onDirectOrHotspotSubnet = linkProps?.linkAddresses?.any { la ->
+                val addr = la.address
+                if (addr is Inet4Address) {
+                    val ip = addr.hostAddress ?: ""
+                    ip.startsWith("192.168.137.") ||
+                        ip.startsWith("192.168.49.") ||
+                        ip.startsWith("192.168.43.") ||
+                        ip.startsWith("172.20.10.")
+                } else {
+                    false
+                }
+            } == true
+            if (onDirectOrHotspotSubnet) return unknown
+
+            if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                val ifaceName = linkProps?.interfaceName
+                val speedMbps = readLinuxNicSpeedMbps(ifaceName)
+                if (speedMbps > 0) {
+                    return mapOf(
+                        "lanInterfaceKind" to "ethernet",
+                        "lanLinkSpeedMbps" to speedMbps,
+                        "lanFrequencyMhz" to 0,
+                        "lanWifiGeneration" to 0,
+                    )
+                }
+                return unknown
+            }
+
+            if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                val info: WifiInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    (nc.transportInfo as? WifiInfo) ?: wifiManager?.connectionInfo
+                } else {
+                    wifiManager?.connectionInfo
+                }
+                if (info == null) return unknown
+
+                val ssid = normalizeSsid(info.ssid)
+                if (ssid != null &&
+                    (ssid.startsWith("DIRECT-") || ssid.startsWith("AndroidShare_"))
+                ) {
+                    return unknown
+                }
+
+                val freqMhz = info.frequency.coerceAtLeast(0)
+                val speedMbps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val tx = info.txLinkSpeedMbps
+                    val rx = info.rxLinkSpeedMbps
+                    val legacy = info.linkSpeed
+                    when {
+                        tx > 0 && rx > 0 -> minOf(tx, rx)
+                        tx > 0 -> tx
+                        rx > 0 -> rx
+                        legacy > 0 -> legacy
+                        else -> 0
+                    }
+                } else {
+                    info.linkSpeed.coerceAtLeast(0)
+                }
+                if (speedMbps <= 0) return unknown
+
+                val wifiGen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    when (info.wifiStandard) {
+                        4 -> 4 // WIFI_STANDARD_11N
+                        5 -> 5 // WIFI_STANDARD_11AC
+                        6 -> 6 // WIFI_STANDARD_11AX (Wi-Fi 6 / 6E)
+                        8 -> 7 // WIFI_STANDARD_11BE (Wi-Fi 7)
+                        else -> 0
+                    }
+                } else {
+                    0
+                }
+
+                return mapOf(
+                    "lanInterfaceKind" to "wifi",
+                    "lanLinkSpeedMbps" to speedMbps,
+                    "lanFrequencyMhz" to freqMhz,
+                    "lanWifiGeneration" to wifiGen,
+                )
+            }
+            unknown
+        } catch (_: Throwable) {
+            unknown
+        }
+    }
+
+    private fun readLinuxNicSpeedMbps(interfaceName: String?): Int {
+        if (interfaceName.isNullOrBlank()) return 0
+        if (!interfaceName.all { it.isLetterOrDigit() || it == '_' || it == '-' }) return 0
+        return try {
+            val speedText = java.io.File("/sys/class/net/$interfaceName/speed").readText().trim()
+            val mbps = speedText.toIntOrNull() ?: 0
+            if (mbps in 1..100000) mbps else 0
+        } catch (_: Throwable) {
+            0
+        }
     }
 
     private fun resolveCanHostDirect5g(hasP2pFeature: Boolean): Boolean {
@@ -2079,6 +2276,14 @@ class DirectFabricHandler(
     }
 
     fun destroy() {
+        mainHandler.removeCallbacks(lanChangeEmitRunnable)
+        val defaultCb = defaultNetworkCallback
+        defaultNetworkCallback = null
+        if (defaultCb != null) {
+            try {
+                connectivityManager?.unregisterNetworkCallback(defaultCb)
+            } catch (_: Throwable) {}
+        }
         if (radioReceiverRegistered) {
             try {
                 appContext.unregisterReceiver(radioStateReceiver)

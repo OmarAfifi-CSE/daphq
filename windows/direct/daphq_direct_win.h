@@ -16,6 +16,10 @@ typedef struct DaphqRadioCapabilities {
   int wifi_enabled;
   int bluetooth_enabled;
   int location_service_enabled;
+  int lan_interface_kind;   // 0 = unknown, 1 = wifi, 2 = ethernet
+  int lan_link_speed_mbps;  // 0 = unknown
+  int lan_frequency_mhz;    // 0 = unknown / ethernet
+  int lan_wifi_generation;  // 0 = unknown, 4 = n, 5 = ac, 6 = ax, 7 = be
 } DaphqRadioCapabilities;
 
 typedef struct DaphqDirectHostInfo {
