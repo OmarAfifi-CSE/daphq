@@ -27,14 +27,17 @@ class _TransferProgressViewState extends State<TransferProgressView> {
   bool _isDirect5gRoute(String? routeLabel) {
     if (routeLabel == null) return false;
     final lower = routeLabel.toLowerCase();
-    return (lower.contains('direct 5ghz') || lower.contains('direct hotspot')) &&
+    return (lower.contains('direct 5ghz') ||
+            lower.contains('direct hotspot') ||
+            lower.contains('high-speed lan')) &&
         !lower.contains('fallback');
   }
 
   bool _isDirectRoute(String? routeLabel) {
     if (routeLabel == null) return false;
     final lower = routeLabel.toLowerCase();
-    return lower.contains('direct') && !lower.contains('fallback');
+    return (lower.contains('direct') || lower.contains('high-speed lan')) &&
+        !lower.contains('fallback');
   }
 
   ({bool isDone, bool isFailed}) _classifyTransferStatus(

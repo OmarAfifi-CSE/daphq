@@ -78,6 +78,7 @@ class DiscoveryService {
   String? _localPeerId;
   String? _localFingerprint;
   PeerCapabilities? _localCapabilities;
+  LanLinkMetrics? _localLanLink;
   int _listenPort = AppConstants.transferPort;
   bool isDiscoverable = true;
   bool _running = false;
@@ -182,11 +183,14 @@ class DiscoveryService {
     String? peerId,
     String? certFingerprint,
     PeerCapabilities? capabilities,
+    LanLinkMetrics? lanLink,
+    bool updateLanLink = false,
     int? listenPort,
   }) {
     if (peerId != null) _localPeerId = peerId;
     if (certFingerprint != null) _localFingerprint = certFingerprint;
     if (capabilities != null) _localCapabilities = capabilities;
+    if (updateLanLink || lanLink != null) _localLanLink = lanLink;
     if (listenPort != null) _listenPort = listenPort;
     if (_running && isDiscoverable && _lastDeviceName != null) {
       _broadcastPresence(_lastDeviceName!, isOnline: true);
@@ -198,6 +202,7 @@ class DiscoveryService {
     String? peerId,
     String? certFingerprint,
     PeerCapabilities? capabilities,
+    LanLinkMetrics? lanLink,
     int? listenPort,
   }) async {
     if (_running) return;
@@ -206,6 +211,7 @@ class DiscoveryService {
     if (peerId != null) _localPeerId = peerId;
     if (certFingerprint != null) _localFingerprint = certFingerprint;
     if (capabilities != null) _localCapabilities = capabilities;
+    if (lanLink != null) _localLanLink = lanLink;
     if (listenPort != null) _listenPort = listenPort;
 
     await _updateLocalIps();
@@ -596,7 +602,8 @@ class DiscoveryService {
           existing.peerId != device.peerId ||
           existing.certFingerprint != device.certFingerprint ||
           existing.port != device.port ||
-          existing.caps != device.caps;
+          existing.caps != device.caps ||
+          existing.lanLink != device.lanLink;
       if (changed && !_devicesController.isClosed) {
         _devicesController.add(_discoveredDevices.values.toList());
       }
@@ -641,6 +648,8 @@ class DiscoveryService {
           if (_localFingerprint != null) 'fp': _localFingerprint,
           if (_localCapabilities != null)
             'caps': _localCapabilities!.toFlagsByte(),
+          if (_localLanLink != null && _localLanLink!.isKnown)
+            'lanLink': _localLanLink!.toJson(),
         }),
       );
 

@@ -23,6 +23,7 @@ class LocalRadioCapabilities {
   final bool missingWifiPermission;
   final bool missingBlePermission;
   final bool locationServiceEnabled;
+  final LanLinkMetrics? lanLink;
 
   const LocalRadioCapabilities({
     required this.hasWifi,
@@ -36,6 +37,7 @@ class LocalRadioCapabilities {
     this.missingWifiPermission = false,
     this.missingBlePermission = false,
     this.locationServiceEnabled = true,
+    this.lanLink,
   })  : wifiHardwarePresent = wifiHardwarePresent ?? hasWifi,
         bluetoothHardwarePresent = bluetoothHardwarePresent ?? hasBle,
         wifiEnabled = wifiEnabled ?? hasWifi,
@@ -70,6 +72,7 @@ class LocalRadioCapabilities {
     bool? missingWifiPermission,
     bool? missingBlePermission,
     bool? locationServiceEnabled,
+    LanLinkMetrics? Function()? lanLink,
   }) {
     return LocalRadioCapabilities(
       hasWifi: hasWifi ?? this.hasWifi,
@@ -86,6 +89,7 @@ class LocalRadioCapabilities {
       missingBlePermission: missingBlePermission ?? this.missingBlePermission,
       locationServiceEnabled:
           locationServiceEnabled ?? this.locationServiceEnabled,
+      lanLink: lanLink != null ? lanLink() : this.lanLink,
     );
   }
 
@@ -107,7 +111,8 @@ class LocalRadioCapabilities {
           bluetoothEnabled == other.bluetoothEnabled &&
           missingWifiPermission == other.missingWifiPermission &&
           missingBlePermission == other.missingBlePermission &&
-          locationServiceEnabled == other.locationServiceEnabled;
+          locationServiceEnabled == other.locationServiceEnabled &&
+          lanLink == other.lanLink;
 
   @override
   int get hashCode => Object.hash(
@@ -122,6 +127,7 @@ class LocalRadioCapabilities {
         missingWifiPermission,
         missingBlePermission,
         locationServiceEnabled,
+        lanLink,
       );
 }
 
@@ -194,6 +200,62 @@ class SmartLinkEvaluator {
     return localHostsGo;
   }
 
+  /// Strict fail-safe check deciding whether the existing Router/Ethernet LAN
+  /// path is positively verified by both OS adapters to outperform a Direct
+  /// 80 MHz 5 GHz SoftAP/P2P switch (~70–95 MB/s + Wi-Fi switch overhead).
+  ///
+  /// Whenever either side's telemetry is unknown/missing (e.g. older peers),
+  /// or on standard Wi-Fi 5 / Wi-Fi 6 half-duplex double-hop routers, returns
+  /// `false` so Daphq preserves exact v3.1.0 Direct 5GHz priority.
+  static bool isRouterLanStrictlyFasterThanDirect({
+    required LanLinkMetrics? local,
+    required LanLinkMetrics? peer,
+  }) {
+    if (local == null || peer == null || !local.isKnown || !peer.isKnown) {
+      return false;
+    }
+
+    // 1. Gigabit+ Ethernet <-> Gigabit+ Ethernet (full-duplex >= 115-1100 MB/s).
+    if (local.isEthernet &&
+        peer.isEthernet &&
+        local.linkSpeedMbps >= 1000 &&
+        peer.linkSpeedMbps >= 1000) {
+      return true;
+    }
+
+    // 2. Gigabit+ Ethernet <-> Wi-Fi 6 / 6E / 7 on 5/6 GHz >= 1200 Mbps
+    //    (single wireless hop + full-duplex wired hop: ~105-280+ MB/s instant).
+    final bool localEthPeerFastWifi =
+        local.isEthernet &&
+        local.linkSpeedMbps >= 1000 &&
+        peer.is5Or6GhzWifi &&
+        peer.linkSpeedMbps >= 1200 &&
+        peer.wifiGeneration >= 6;
+    final bool peerEthLocalFastWifi =
+        peer.isEthernet &&
+        peer.linkSpeedMbps >= 1000 &&
+        local.is5Or6GhzWifi &&
+        local.linkSpeedMbps >= 1200 &&
+        local.wifiGeneration >= 6;
+    if (localEthPeerFastWifi || peerEthLocalFastWifi) {
+      return true;
+    }
+
+    // 3. Wi-Fi 6E / Wi-Fi 7 <-> Wi-Fi 6E / Wi-Fi 7 ultra-wide (>= 2400 Mbps
+    //    both sides: even after half-duplex double-hop penalty, beats 80 MHz
+    //    Direct SoftAP without switching Wi-Fi networks).
+    if (local.is5Or6GhzWifi &&
+        peer.is5Or6GhzWifi &&
+        local.wifiGeneration >= 6 &&
+        peer.wifiGeneration >= 6 &&
+        local.linkSpeedMbps >= 2400 &&
+        peer.linkSpeedMbps >= 2400) {
+      return true;
+    }
+
+    return false;
+  }
+
   LinkPlan planTransfer({
     required UnifiedPeer peer,
     required LocalRadioCapabilities localCaps,
@@ -227,6 +289,25 @@ class SmartLinkEvaluator {
         useReverseConnect: false,
         shouldLocalHostDirectGroup: false,
         reason: 'Direct Hotspot',
+      );
+    }
+
+    // 0.5. Strict fail-safe high-speed LAN fast-path: keep the existing
+    // encrypted Router/Ethernet LAN ONLY when OS telemetry on BOTH peers
+    // positively confirms a strictly faster link than Direct 5GHz SoftAP.
+    if (peer.hasLan &&
+        lanProbeHealthy &&
+        isRouterLanStrictlyFasterThanDirect(
+          local: localCaps.lanLink,
+          peer: peer.lanLink,
+        )) {
+      return LinkPlan(
+        strategy: LinkExecutionStrategy.lanTlsDirect,
+        useTls: tls,
+        parallelStreams: streams,
+        useReverseConnect: false,
+        shouldLocalHostDirectGroup: false,
+        reason: 'High-Speed LAN',
       );
     }
     final bool localCanHostGroup = localCaps.canHostDirect5g ||

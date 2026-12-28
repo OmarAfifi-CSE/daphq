@@ -417,6 +417,8 @@ class TransferCubit extends Cubit<TransferState> {
       peerId: identity.peerId,
       certFingerprint: identity.certFingerprint,
       capabilities: _localPeerCaps,
+      lanLink: caps.lanLink,
+      updateLanLink: true,
       listenPort: _activeListenPort,
     );
 
@@ -1712,6 +1714,18 @@ class TransferCubit extends Cubit<TransferState> {
           startReceiver();
         }
       }
+
+      // Refresh local LAN telemetry whenever router/Ethernet connectivity
+      // changes while idle so cached lanLink never goes stale across networks.
+      if (!state.isDirectLinkConnecting &&
+          !_isDirectTransferActive &&
+          !_activeHostedDirectSession &&
+          !_isStartingHostedDirect &&
+          !_isHandlingIncomingDirect &&
+          !state.isTransferring &&
+          !state.isReceivingActive) {
+        unawaited(refreshCapabilities(restartBleIfNeeded: false));
+      }
     });
   }
 
@@ -2926,6 +2940,7 @@ class TransferCubit extends Cubit<TransferState> {
           expectedPeerFingerprint: peer.certFingerprint,
           localIdentity: identity,
           parallelStreams: plan.parallelStreams,
+          adaptiveStreamScaling: true,
           onVerifyPeerFingerprint: peer.fingerprintPrefix != null
               ? (actualFp) async => actualFp.toLowerCase().startsWith(
                     peer.fingerprintPrefix!.toLowerCase(),
@@ -3088,7 +3103,9 @@ class TransferCubit extends Cubit<TransferState> {
         final routeLabel =
             SmartLinkEvaluator.isDirectHotspotOrP2pSubnetIp(peer.lanIp)
             ? 'Direct Hotspot'
-            : 'Wi-Fi Network';
+            : (plan.reason == 'High-Speed LAN'
+                  ? 'High-Speed LAN'
+                  : 'Wi-Fi Network');
         await sendViaLan(routeLabel);
       }
 
@@ -3591,6 +3608,7 @@ class TransferCubit extends Cubit<TransferState> {
           expectedPeerFingerprintProvider: () => verifiedFingerprint,
           localIdentity: identity,
           parallelStreams: plan.parallelStreams,
+          adaptiveStreamScaling: true,
           listenForReverseReceiver: true,
           reverseAuthToken: reverseToken,
           reverseConnectTimeout: const Duration(seconds: 35),
@@ -3651,6 +3669,7 @@ class TransferCubit extends Cubit<TransferState> {
           expectedPeerFingerprintProvider: () => verifiedFingerprint,
           localIdentity: identity,
           parallelStreams: plan.parallelStreams,
+          adaptiveStreamScaling: true,
           onVerifyPeerFingerprint: (actualFp) => verifyPeerCert(actualFp),
           directFrequencyProvider: () => _activeDirectFrequencyMhz,
           isPrivateDirectLinkProvider: () => true,
@@ -3900,6 +3919,7 @@ class TransferCubit extends Cubit<TransferState> {
           expectedPeerFingerprintProvider: () => verifiedFingerprint,
           localIdentity: identity,
           parallelStreams: plan.parallelStreams,
+          adaptiveStreamScaling: true,
           listenForReverseReceiver: true,
           reverseAuthToken: reverseToken,
           reverseConnectTimeout: const Duration(seconds: 35),
@@ -4022,6 +4042,7 @@ class TransferCubit extends Cubit<TransferState> {
       expectedPeerFingerprintProvider: () => verifiedFingerprint,
       localIdentity: identity,
       parallelStreams: plan.parallelStreams,
+      adaptiveStreamScaling: true,
       onVerifyPeerFingerprint: (actualFp) => verifyPeerCert(actualFp),
       directFrequencyProvider: () => _activeDirectFrequencyMhz,
       isPrivateDirectLinkProvider: () => true,

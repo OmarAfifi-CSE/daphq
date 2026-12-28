@@ -8,6 +8,7 @@ class DiscoveryModel {
   final String? certFingerprint;
   final int port;
   final PeerCapabilities? caps;
+  final LanLinkMetrics? lanLink;
 
   DiscoveryModel({
     required this.name,
@@ -17,6 +18,7 @@ class DiscoveryModel {
     this.certFingerprint,
     this.port = 62004,
     this.caps,
+    this.lanLink,
   });
 
   factory DiscoveryModel.fromJson(Map<String, dynamic> json, String sourceIp) {
@@ -36,6 +38,7 @@ class DiscoveryModel {
       caps: rawCaps is num
           ? PeerCapabilities.fromFlagsByte(rawCaps.toInt())
           : null,
+      lanLink: LanLinkMetrics.fromJson(json['lanLink']),
     );
   }
 

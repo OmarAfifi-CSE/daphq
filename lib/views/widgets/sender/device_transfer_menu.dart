@@ -113,6 +113,15 @@ class DeviceTransferMenu extends StatefulWidget {
       );
     }
 
+    if (plan.reason == 'High-Speed LAN') {
+      return (
+        label: 'High-Speed LAN • Encrypted',
+        icon: Icons.bolt_rounded,
+        color: AppColors.success,
+        isUnreachable: false,
+      );
+    }
+
     switch (plan.strategy) {
       case LinkExecutionStrategy.lanTriggeredDirectP2p:
         return (
