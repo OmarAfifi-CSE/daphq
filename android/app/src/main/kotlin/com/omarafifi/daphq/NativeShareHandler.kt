@@ -3,7 +3,6 @@ package com.omarafifi.daphq
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
@@ -11,9 +10,6 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.security.MessageDigest
 
 private const val TAG = "NativeShareHandler"
 private const val EXTRA_SHARE_CONSUMED = "com.omarafifi.daphq.SHARE_CONSUMED"
@@ -147,79 +143,65 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
             if (shouldCleanFirst) {
                 cleanShareCache()
             }
-            val shareCacheDir = File(appContext.externalCacheDir ?: appContext.cacheDir, "daphq_shared")
-            if (!shareCacheDir.exists()) shareCacheDir.mkdirs()
-            val canonicalCachePrefix = shareCacheDir.canonicalPath + File.separator
 
-            val startEvent = JSONObject().apply {
-                put("status", "start")
-                put("count", uris.size)
-            }.toString()
-            withContext(Dispatchers.Main) {
-                if (eventSink != null) {
-                    eventSink?.success(startEvent)
-                } else {
-                    synchronized(pendingPaths) {
-                        pendingPaths.add(startEvent)
+            var startSent = false
+            suspend fun emitStartOnce() {
+                if (startSent) return
+                startSent = true
+                val startEvent = JSONObject().apply {
+                    put("status", "start")
+                    put("count", uris.size)
+                }.toString()
+                withContext(Dispatchers.Main) {
+                    if (eventSink != null) {
+                        eventSink?.success(startEvent)
+                    } else {
+                        synchronized(pendingPaths) {
+                            pendingPaths.add(startEvent)
+                        }
                     }
                 }
+            }
+
+            // Only show the loading spinner up front for large batches; single
+            // or small local shares resolve zero-copy in ~1-3 ms with zero flash!
+            if (uris.size > 20) {
+                emitStartOnce()
             }
 
             uris.forEach { uri ->
                 if (!isActive) return@launch // Stop processing if job was cancelled
 
-                val rawName = try {
-                    getFileName(uri) ?: "shared_file"
+                val meta = try {
+                    AndroidUriPathResolver.queryUriMeta(appContext, uri)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to resolve shared file name: $e")
-                    "shared_file"
+                    Log.w(TAG, "Failed to resolve shared file metadata: $e")
+                    ResolvedUriMeta(displayName = "shared_file", sizeBytes = null)
                 }
-                val originalName = sanitizeFileName(rawName)
 
-                var destFile: File? = null
-                var bucketDir: File? = null
                 try {
-                    // Isolate each shared URI in its own deterministic hash subdirectory
-                    // instead of prepending a hash prefix to the filename itself, so the
-                    // original filename is preserved verbatim while deduplicating re-shares
-                    // and avoiding collisions between distinct URIs sharing a basename.
-                    val uriBucket = sha256HexPrefix(uri.toString(), 16)
-                    val targetBucketDir = File(shareCacheDir, uriBucket)
-                    if (!targetBucketDir.exists()) targetBucketDir.mkdirs()
-                    if (!targetBucketDir.canonicalPath.startsWith(canonicalCachePrefix)) {
-                        throw SecurityException("Unsafe shared bucket rejected")
-                    }
-                    bucketDir = targetBucketDir
-                    val canonicalBucketPrefix = targetBucketDir.canonicalPath + File.separator
-                    val candidate = File(targetBucketDir, originalName)
-                    if (!candidate.canonicalPath.startsWith(canonicalBucketPrefix)) {
-                        throw SecurityException("Unsafe shared filename rejected: $originalName")
-                    }
-                    destFile = candidate
-
-                    val input = appContext.contentResolver.openInputStream(uri)
-                        ?: throw IOException("Unable to open input stream for shared URI")
-                    input.use { stream ->
-                        FileOutputStream(candidate).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val bytesRead = stream.read(buffer)
-                                if (bytesRead == -1) break
-                                output.write(buffer, 0, bytesRead)
-                            }
-                        }
+                    // Zero-copy fast path: resolve real readable local file directly
+                    // without duplicating multi-GB files into cache.
+                    val resolvedFile = AndroidUriPathResolver.tryResolveDirectReadableFile(
+                        appContext,
+                        uri,
+                        meta,
+                    ) ?: run {
+                        emitStartOnce()
+                        AndroidUriPathResolver.copyUriToIsolatedCache(
+                            context = appContext,
+                            uri = uri,
+                            meta = meta,
+                            cacheSubdir = "daphq_shared",
+                            isCancelled = { !isActive },
+                        )
                     }
 
-                    if (!isActive) {
-                        candidate.delete() // Clean up if cancelled during copy
-                        targetBucketDir.delete()
-                        return@launch
-                    }
+                    if (!isActive) return@launch
 
                     // Send path to Flutter immediately
                     withContext(Dispatchers.Main) {
-                        val path = candidate.absolutePath
+                        val path = resolvedFile.absolutePath
                         if (eventSink != null) {
                             eventSink?.success(path)
                         } else {
@@ -229,23 +211,17 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
                         }
                     }
                 } catch (e: CancellationException) {
-                    try {
-                        destFile?.delete()
-                        bucketDir?.delete()
-                    } catch (_: Exception) {}
                     throw e
+                } catch (_: InterruptedException) {
+                    return@launch
                 } catch (e: Exception) {
-                    try {
-                        destFile?.delete()
-                        bucketDir?.delete()
-                    } catch (_: Exception) {}
                     if (!isActive) return@launch
                     // Plan T-015: a failed copy must reach the user — the
                     // "done" event alone would silently drop this file.
-                    Log.w(TAG, "Failed to copy shared file $originalName: $e")
+                    Log.w(TAG, "Failed to stage shared file ${meta.displayName}: $e")
                     val errorEvent = JSONObject().apply {
                         put("status", "error")
-                        put("name", originalName)
+                        put("name", meta.displayName)
                     }.toString()
                     withContext(Dispatchers.Main) {
                         if (eventSink != null) {
@@ -277,29 +253,29 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
         }
     }
 
-    private fun sanitizeFileName(name: String): String {
-        val stripped = name.replace(Regex("[/\\\\\\x00]"), "_").trim()
-        return if (stripped.isEmpty() || stripped == "." || stripped == "..") {
-            "shared_file"
-        } else {
-            stripped
-        }
-    }
-
     private fun cancelCurrentShare() {
         shareJob?.cancel()
         shareJob = null
     }
 
     private fun cleanShareCache() {
-        try {
-            val shareCacheDir = File(appContext.externalCacheDir ?: appContext.cacheDir, "daphq_shared")
-            if (shareCacheDir.exists()) {
-                shareCacheDir.deleteRecursively()
+        for (sub in arrayOf("daphq_shared", "daphq_picked")) {
+            try {
+                val dir = File(appContext.externalCacheDir ?: appContext.cacheDir, sub)
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to clean $sub cache: $e")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to clean share cache: $e")
         }
+    }
+
+    fun notifyExternalProcessing(active: Boolean) {
+        val statusEvent = JSONObject().apply {
+            put("status", if (active) "start" else "done")
+        }.toString()
+        eventSink?.success(statusEvent)
     }
 
     fun destroy() {
@@ -311,51 +287,5 @@ class NativeShareHandler(context: Context, messenger: BinaryMessenger) {
         eventSink = null
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
-    }
-
-    private fun sha256HexPrefix(input: String, hexChars: Int): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        val out = StringBuilder(hexChars)
-        for (byte in digest) {
-            if (out.length >= hexChars) break
-            val v = byte.toInt() and 0xFF
-            out.append(Character.forDigit(v ushr 4, 16))
-            if (out.length < hexChars) {
-                out.append(Character.forDigit(v and 0x0F, 16))
-            }
-        }
-        return out.toString()
-    }
-
-    private fun getFileName(uri: Uri): String? {
-        var result: String? = null
-        if (uri.scheme == "content") {
-            try {
-                appContext.contentResolver.query(
-                    uri,
-                    arrayOf(OpenableColumns.DISPLAY_NAME),
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (index != -1) {
-                            result = cursor.getString(index)?.takeIf { it.isNotBlank() }
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "ContentResolver DISPLAY_NAME query failed: $e")
-            }
-        }
-        if (result.isNullOrBlank()) {
-            val segment = uri.lastPathSegment ?: uri.path
-            result = segment
-                ?.substringAfterLast('/')
-                ?.substringAfterLast(':')
-                ?.takeIf { it.isNotBlank() }
-        }
-        return result
     }
 }

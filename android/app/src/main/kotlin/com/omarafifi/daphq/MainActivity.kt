@@ -7,6 +7,7 @@ import io.flutter.embedding.engine.FlutterEngine
 class MainActivity: FlutterActivity() {
     private var shareHandler: NativeShareHandler? = null
     private var folderHandler: NativeFolderHandler? = null
+    private var filePickerHandler: NativeFilePickerHandler? = null
     private var directFabricHandler: DirectFabricHandler? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -15,10 +16,21 @@ class MainActivity: FlutterActivity() {
         
         folderHandler = NativeFolderHandler(applicationContext, messenger)
         shareHandler = NativeShareHandler(applicationContext, messenger)
+        filePickerHandler = NativeFilePickerHandler(this, messenger) { active ->
+            shareHandler?.notifyExternalProcessing(active)
+        }
         directFabricHandler = DirectFabricHandler(applicationContext, messenger)
 
         // Process initial intent
         shareHandler?.handleIntent(intent)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (filePickerHandler?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -30,6 +42,8 @@ class MainActivity: FlutterActivity() {
     override fun onDestroy() {
         folderHandler?.destroy()
         folderHandler = null
+        filePickerHandler?.destroy()
+        filePickerHandler = null
         shareHandler?.destroy()
         shareHandler = null
         directFabricHandler?.destroy()
