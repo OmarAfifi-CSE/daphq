@@ -8,10 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [3.3.0] (`3.3.0+13`)
 
-Dedicated Background Isolate Data Engine & pinned multi-stream TLS 1.3 data-plane release over `v3.2.0`: moves all multi-stream disk I/O, framing, buffer pooling, and parallel socket pumping off the Flutter UI thread for locked 60/120 FPS responsiveness and **3.2× faster encrypted LAN throughput**, adds pinned `tlsDataPort` with zero-split-brain fallback and 100% backward compatibility with `v3.1.x`/`v3.2.x`, hardens every concurrency and LAN DoS edge case across three independent adversarial Refutation Gate rounds, and expands automated coverage to **236 passing tests**.
+Dedicated Background Isolate Data Engine, pinned multi-stream TLS 1.3 data-plane, and zero-copy instant Android file picking/sharing release over `v3.2.0`: moves all multi-stream disk I/O, framing, buffer pooling, and parallel socket pumping off the Flutter UI thread for locked 60/120 FPS responsiveness and **3.2× faster encrypted LAN throughput**, adds pinned `tlsDataPort` with zero-split-brain fallback and 100% backward compatibility with `v3.1.x`/`v3.2.x`, eliminates multi-GB Android cache-copy delays when picking or sharing local files, hardens every concurrency and LAN DoS edge case across three independent adversarial Refutation Gate rounds, upgrades Flutter/packages to `Flutter 3.50.4` / `Dart 3.14.4`, and expands automated coverage to **236 passing tests**.
 
 ### Added
 
+* **Zero-Copy Instant Android File Picking & Sharing (`AndroidUriPathResolver.kt`, `NativeFilePickerHandler.kt`, `NativeShareHandler.kt`, `android_native_file_picker.dart`):**
+  * Added a 5-point verified zero-copy URI resolver (`file://`, `DocumentsContract`, `MediaStore`, Android 13–16 Photo Picker with real disk filename recovery, and kernel `/proc/self/fd` readlink with Work Profile & SD-card normalization) so picking or sharing multi-GB local files on Android stages instantaneously (`~1–2 ms`) without duplicating gigabytes into app cache or showing `"Processing files..."`.
+  * Preserves automatic `1 MB`-buffered isolated cache fallback (`daphq_shared/` / `daphq_picked/`) with live progress feedback strictly for cloud-backed or sandboxed URIs (e.g., Google Drive) and never modifies or deletes user files during cache cleanup.
+  * Eliminated premature `"Processing files..."` loading overlays while OS file/folder pickers are open, replacing them with an internal re-entrancy guard (`_isNativePickerOpen`).
 * **Dedicated Background Isolate Data Engine (`sender_isolate_worker.dart`, `receiver_isolate_worker.dart`, `isolate_transfer_codec.dart`, `cert_fingerprint.dart`):**
   * Offloaded multi-stream v2 file reads/writes, `TinyFilePrefetcher`, `SenderFrameBufferPool`, `ReceiverPayloadBufferPool`, `ParallelReceiveSession`, `.daphq-resume` manifest persistence, and 0-byte file materialization into dedicated pure-Dart background `Isolate`s — keeping sockets and disk I/O inside the worker isolate so **zero payload bytes cross isolate boundaries** while streaming lightweight throttled progress (`100 ms`) to the UI thread.
   * Extracted pure-Dart X.509 SHA-256 fingerprint helpers (`lib/security/cert_fingerprint.dart`) so background isolates carry zero transitive `package:flutter/` or `MethodChannel` dependencies.
@@ -20,6 +24,9 @@ Dedicated Background Isolate Data Engine & pinned multi-stream TLS 1.3 data-plan
   * Added additive `tlsDataPortCap` negotiation inside the `v: 2` control handshake so encrypted Router LAN / High-Speed LAN transfers bind a dedicated TLS 1.3 data server inside the receiver (or reverse-bind sender) isolate, strictly pinned to `expectedPeerFingerprint`, peer IP, and TLS-exchanged `dataToken`.
   * Implemented Worker-0 all-or-nothing port election (`connectFastDataWithElection`): Worker 0 probes the dedicated port once and pins Workers `1..N-1` to the winning port, preventing split-brain sessions if a firewall blocks the ephemeral port while guaranteeing `HandshakeException` / `TlsException` certificate mismatches **never** fall back.
   * Preserves 100% seamless backward compatibility with older `v3.1.x` and `v3.2.x` peers (which simply omit `tlsDataPortCap` and continue using port `62004`).
+* **Optional Creator Support & Toolchain Upgrade (`InfoDialog`, `README.md`, `docs/index.html`, `pubspec.yaml`):**
+  * Added an unobtrusive **Support Project** link (`https://ko-fi.com/omarafifi`) in `InfoDialog`, `README.md`, and the official website footer.
+  * Upgraded dependencies to the latest compatible releases under **Flutter 3.50.4 / Dart 3.14.4** (`flutter_markdown_plus ^2.0.2`, `material_ui ^1.14.0`, `flutter_bloc ^9.1.4`, `path_provider ^2.1.7`, `meta ^1.19.0`).
 
 ### Hardened & Fixed
 
