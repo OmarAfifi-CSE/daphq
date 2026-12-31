@@ -18,7 +18,7 @@
     <img alt="Windows 10/11 + Android" src="https://img.shields.io/badge/Platforms-Windows_10%2F11_%2B_Android-448AFF?style=flat-square">
     <img alt="Offline Transfers" src="https://img.shields.io/badge/100%25_Local-No_Internet_Needed-64B5F6?style=flat-square">
     <img alt="Zero Telemetry" src="https://img.shields.io/badge/Telemetry-Zero-0A0A1A?style=flat-square">
-    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-198_Passing-2EA043?style=flat-square">
+    <img alt="Automated Tests" src="https://img.shields.io/badge/Tests-221_Passing-2EA043?style=flat-square">
   </p>
 
   <br>
@@ -88,12 +88,13 @@ Open the app on both devices         Nearby phones & PCs appear          Approve
 
 ## ✨ Designed for Everyday Reliability
 
-* **Real 5GHz Speed, Zero Bloat:** Streams directly over your local Wi-Fi hardware to hit full Wi-Fi speeds instead of slowing down inside web wrappers or cloud uploads.
+* **Real 5GHz &amp; High-Speed LAN Performance:** Streams directly over your local Wi-Fi or Gigabit/Multi-Gigabit Ethernet—using Direct 5GHz Wi-Fi automatically, or staying on encrypted **High-Speed LAN** when your Ethernet or Wi-Fi 6E/7 router is even faster.
+* **Automatic Resume on Drops:** If a multi-gigabyte file or folder gets interrupted mid-transfer, simply retry and Daphq picks up right where it left off instead of starting over from 0% (while tapping **Cancel** cleans up immediately).
 * **Smart Automatic Connection:** Works smoothly between Android ↔ Windows, Android ↔ Android, and PC ↔ PC—negotiating the fastest direct link automatically and falling back cleanly to encrypted local Wi-Fi when needed.
 * **Whole Folder &amp; Exact Filename Fidelity:** Preserves nested directory trees (including empty subfolders and 0-byte files) and original shared filenames verbatim—safely renaming duplicates (`photo (1).jpg`) instead of overwriting.
 * **Trusted Devices Without Clutter:** Check **Trust this device** once so future drops from your own phone or PC start instantly; see which keys are currently active and remove older keys after reinstalling in one tap.
 * **1-Tap Retry, Transfer History &amp; Quick Access:** Retry interrupted sends with a single tap, review completed transfers anytime, and jump straight to received files with **Show in Folder**.
-* **Clear Status, Not Cryptic Errors:** Live route badges (`Direct 5GHz Wi-Fi`, `Direct Hotspot`, `Wi-Fi Network • Encrypted`), friendly status prompts, and synced sender/receiver progress bars (`MB/s` and live ETA).
+* **Clear Status, Not Cryptic Errors:** Live route badges (`Direct 5GHz Wi-Fi`, `High-Speed LAN`, `Direct Hotspot`, `Wi-Fi Network • Encrypted`), friendly status prompts, and synced sender/receiver progress bars (`MB/s` and live ETA).
 
 ---
 
@@ -117,9 +118,9 @@ Get the latest ready-to-run builds for **Windows 10/11** and **Android** from th
 
 ### Split-Plane Architecture
 
-* **Discovery & Trust Plane:** UDP broadcasts + BLE GATT beacons feed `PeerRegistry`. Device pairing and control actions (`startHostAndWait`, `joinHost`, `joinFailed`, `hostFailed`, `teardown`, transfer approval) run over **EC P-256 TLS 1.3** with SHA-256 certificate pinning (`lib/security/device_identity_service.dart`, `lib/security/trusted_devices_service.dart`).
-* **Bulk Data Plane:** Multi-stream v2 workers (`lib/controllers/sender_controller.dart`, `lib/controllers/receiver_controller.dart`, `lib/controllers/v2_protocol_framing.dart`) keep all shared Router LAN workers strictly on pinned **TLS 1.3**, while private WPA2-PSK Direct P2P / Hotspot links accelerate over peer-IP and TLS-exchanged `dataToken`-authenticated fast TCP workers with `tcpNoDelay`, zero-copy `Uint8List.sublistView` slicing, an `8 MB` flush threshold, and strict `safeRelativePath` traversal sanitization.
-* **Native Radio Fabric:** Serialized Windows WinRT SoftAP & Wi-Fi Direct (`windows/direct/daphq_direct_win.cpp`) with ephemeral WLAN client profiles and manual hotspot preservation; Android Kotlin BLE/P2P/LOHS controller (`android/app/src/main/kotlin/com/omarafifi/daphq/DirectFabricHandler.kt`) supporting Android 16 5GHz Local-Only Hotspot.
+* **Discovery & Trust Plane:** UDP broadcasts + BLE GATT beacons feed `PeerRegistry` with additive `LanLinkMetrics` telemetry. Device pairing and control actions (`startHostAndWait`, `joinHost`, `joinFailed`, `hostFailed`, `teardown`, transfer approval) run over **EC P-256 TLS 1.3** with SHA-256 certificate pinning (`lib/security/device_identity_service.dart`, `lib/security/trusted_devices_service.dart`).
+* **Bulk Data Plane:** Adaptive single-stream & multi-stream protocol (`lib/protocol/sender_controller.dart`, `lib/protocol/receiver_controller.dart`, `lib/protocol/transfer_protocol.dart`, `lib/protocol/transfer_buffer_pool.dart`, `lib/protocol/transfer_resume_store.dart`) keeps all shared Router LAN workers strictly on pinned **TLS 1.3**, accelerates private WPA2-PSK Direct P2P / Hotspot links over peer-IP + `dataToken`-authenticated TCP workers with rotating buffer pools, tiny-file prefetching (`TinyFilePrefetcher`), resumable `.daphq-resume` manifests, and strict `safeRelativePath` traversal sanitization.
+* **Native Radio Fabric:** Serialized Windows WinRT SoftAP, Wi-Fi Direct & NDIS/WLAN link telemetry (`windows/direct/daphq_direct_win.cpp`) with ephemeral WLAN client profiles and manual hotspot preservation; Android Kotlin BLE/P2P/LOHS controller & link telemetry (`android/app/src/main/kotlin/com/omarafifi/daphq/DirectFabricHandler.kt`) supporting Android 16 5GHz Local-Only Hotspot.
 
 ### Build & Quality Gates
 
@@ -128,7 +129,7 @@ git clone https://github.com/omarafifi-cse/daphq.git
 cd daphq
 flutter pub get
 
-# Static analysis & automated test suite (198 passing tests)
+# Static analysis & automated test suite (221 passing tests)
 flutter analyze
 flutter test
 ```
