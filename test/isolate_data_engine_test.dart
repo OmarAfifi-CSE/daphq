@@ -384,7 +384,7 @@ void main() {
       );
       final boundPort = await rxListening.future;
 
-      // Manually act as a v3.2 sender that advertises tlsDataPortCap=true
+      // Manually act as a v3.3 sender that advertises tlsDataPortCap=true
       // (so receiver spawns bindTls isolate and returns tlsDataPort in READY),
       // then intentionally connects its data workers to primary `boundPort`
       // as if a strict firewall dropped tlsDataPort.
@@ -441,7 +441,7 @@ void main() {
         expect(
           ready['tlsDataPort'],
           isA<int>().having((p) => p, 'positive port', greaterThan(0)),
-          reason: 'Receiver must advertise isolate tlsDataPort for v3.2 LAN TLS',
+          reason: 'Receiver must advertise isolate tlsDataPort for v3.3 LAN TLS',
         );
         expect(
           ready['dataPort'],
@@ -513,7 +513,7 @@ void main() {
       }
     });
 
-    test('Backward compatibility: v3.2 Isolate Sender <-> non-isolate v3.1-style Receiver over TLS 1.3', () async {
+    test('Backward compatibility: v3.3 Isolate Sender <-> non-isolate v3.1/v3.2 Receiver over TLS 1.3', () async {
       final data = _deterministicBytes(4 * 1024 * 1024, seed: 303);
       final srcFile = File(p.join(srcDir.path, 'compat.bin'))
         ..writeAsBytesSync(data);

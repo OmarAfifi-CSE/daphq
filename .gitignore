@@ -48,3 +48,4 @@ app.*.map.json
 android/build/
 .aidesigner/*
 !.aidesigner/.gitkeep
+/qa/
