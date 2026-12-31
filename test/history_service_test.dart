@@ -68,6 +68,25 @@ void main() {
       await HistoryService.clearHistory();
       expect(await HistoryService.loadHistory(), isEmpty);
     });
+
+    test('recovers cleanly from a .bak file left by a mid-swap crash', () async {
+      await HistoryService.addEntry(
+        fileName: 'recovered_file.zip',
+        fileSizeMB: 42.0,
+        direction: 'receive',
+        status: 'success',
+      );
+      final target = File('${tempDir.path}/daphq_history.json');
+      final bak = File('${target.path}.bak');
+      await target.rename(bak.path);
+      expect(await target.exists(), isFalse);
+      expect(await bak.exists(), isTrue);
+
+      final loaded = await HistoryService.loadHistory();
+      expect(loaded.length, 1);
+      expect(loaded.first.fileName, 'recovered_file.zip');
+      expect(await target.exists(), isTrue);
+    });
   });
 }
 

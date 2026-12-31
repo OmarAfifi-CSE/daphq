@@ -4,7 +4,7 @@ import '../fabric/peer_models.dart';
 import '../fabric/smart_link_evaluator.dart';
 import '../security/trusted_devices_service.dart';
 import '../core/app_constants.dart';
-import '../core/file_utils.dart';
+import '../core/utils/formatters.dart';
 
 class AuthRequest {
   final String senderIp;
@@ -31,7 +31,7 @@ class AuthRequest {
     this.hasSameNameTrustedPeer = false,
   });
 
-  String get formattedSize => FileUtils.formatSizeMB(totalSizeMB);
+  String get formattedSize => DaphqFormatters.formatSizeMB(totalSizeMB);
 }
 
 class TransferState {

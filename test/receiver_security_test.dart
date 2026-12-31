@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:daphq/controllers/receiver_controller.dart';
+import 'package:daphq/protocol/receiver_controller.dart';
 
 /// Security regression tests for plan T-001 (path traversal).
 ///

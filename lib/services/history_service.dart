@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
+
+import 'package:meta/meta.dart';
 import 'package:path_provider/path_provider.dart';
 
-import '../core/file_utils.dart';
+import '../core/storage/atomic_file_writer.dart';
+import '../core/utils/formatters.dart';
 
 class HistoryEntry {
   final String id;
@@ -45,28 +47,15 @@ class HistoryEntry {
         localPath: json['localPath'] as String?,
       );
 
-  String formattedDateAt(DateTime now, {DateTime? yesterday}) {
-    final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
-    final difference = now.difference(date);
-    final prevDay = yesterday ?? now.subtract(const Duration(days: 1));
+  String formattedDateAt(DateTime now, {DateTime? yesterday}) =>
+      DaphqFormatters.formatRelativeTimestamp(
+        timestamp,
+        now: now,
+        yesterday: yesterday,
+        useHourRelativeToday: false,
+      );
 
-    if (difference.inMinutes < 1) {
-      return 'Just now';
-    } else if (difference.inHours < 1) {
-      return '${difference.inMinutes}m ago';
-    } else if (difference.inDays < 1 && date.day == now.day) {
-      return '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
-    } else if (difference.inDays < 2 &&
-        date.year == prevDay.year &&
-        date.month == prevDay.month &&
-        date.day == prevDay.day) {
-      return 'Yesterday';
-    } else {
-      return '${date.day}/${date.month}/${date.year}';
-    }
-  }
-
-  String get formattedSize => FileUtils.formatSizeMB(fileSizeMB);
+  String get formattedSize => DaphqFormatters.formatSizeMB(fileSizeMB);
 }
 
 class HistoryEntryInput {
@@ -87,36 +76,24 @@ class HistoryEntryInput {
 
 class HistoryService {
   static const int _maxHistoryItems = 2000;
-  static Future<void> _writeQueue = Future<void>.value();
+  static final AsyncSerialQueue _queue = AsyncSerialQueue();
 
   @visibleForTesting
   static Future<Directory> Function()? directoryProvider;
 
-  static Future<T> _enqueue<T>(Future<T> Function() op) {
-    final completer = Completer<T>();
-    _writeQueue = _writeQueue.then((_) async {
-      try {
-        completer.complete(await op());
-      } catch (e, st) {
-        completer.completeError(e, st);
-      }
-    });
-    return completer.future;
-  }
+  static Future<T> _enqueue<T>(Future<T> Function() op) => _queue.enqueue(op);
 
   static Future<File> _getFile() async {
     final dir = await (directoryProvider ?? getApplicationSupportDirectory)();
-    final file = File('${dir.path}/daphq_history.json');
-    if (!await file.exists()) {
-      await file.create(recursive: true);
-      await file.writeAsString(jsonEncode([]));
-    }
-    return file;
+    return File('${dir.path}/daphq_history.json');
   }
 
   static Future<List<HistoryEntry>> _readEntriesUnlocked() async {
     final file = await _getFile();
-    final content = await file.readAsString();
+    final content = await AtomicFileWriter.readStringRecoveringBackup(file);
+    if (content == null || content.trim().isEmpty) {
+      return [];
+    }
     final List<dynamic> decoded = jsonDecode(content);
     return decoded
         .map((item) => HistoryEntry.fromJson(item as Map<String, dynamic>))
@@ -125,19 +102,20 @@ class HistoryService {
 
   static Future<void> _writeEntriesUnlocked(List<HistoryEntry> entries) async {
     final file = await _getFile();
-    final tmpFile = File('${file.path}.tmp');
     final encoded = jsonEncode(entries.map((e) => e.toJson()).toList());
-    await tmpFile.writeAsString(encoded, flush: false);
-    await tmpFile.rename(file.path);
+    await AtomicFileWriter.writeString(file, encoded, flush: true);
   }
 
-  /// Load all history entries
-  static Future<List<HistoryEntry>> loadHistory() async {
-    try {
-      return await _readEntriesUnlocked();
-    } catch (_) {
-      return [];
-    }
+  /// Load all history entries through the serialized queue to eliminate
+  /// Windows NTFS read/rename races and silent empty-history flashes.
+  static Future<List<HistoryEntry>> loadHistory() {
+    return _enqueue(() async {
+      try {
+        return await _readEntriesUnlocked();
+      } catch (_) {
+        return [];
+      }
+    });
   }
 
   /// Add multiple entries atomically through the serialized write queue

@@ -82,6 +82,7 @@ class DirectRadioStateEvent extends DirectFabricEvent {
   final bool missingWifiPermission;
   final bool missingBlePermission;
   final bool locationServiceEnabled;
+  final LanLinkMetrics? lanLink;
 
   const DirectRadioStateEvent({
     required this.hasWifi,
@@ -96,6 +97,7 @@ class DirectRadioStateEvent extends DirectFabricEvent {
     this.missingWifiPermission = false,
     this.missingBlePermission = false,
     this.locationServiceEnabled = true,
+    this.lanLink,
   })  : wifiHardwarePresent = wifiHardwarePresent ?? hasWifi,
         bluetoothHardwarePresent = bluetoothHardwarePresent ?? hasBle,
         wifiEnabled = wifiEnabled ?? hasWifi,
@@ -114,6 +116,7 @@ class DirectRadioStateEvent extends DirectFabricEvent {
       missingWifiPermission: missingWifiPermission,
       missingBlePermission: missingBlePermission,
       locationServiceEnabled: locationServiceEnabled,
+      lanLink: lanLink,
     );
   }
 }
@@ -248,6 +251,7 @@ class DirectNativeBridge {
           missingBlePermission: map['missingBlePermission'] == true,
           locationServiceEnabled:
               map['locationServiceEnabled'] as bool? ?? true,
+          lanLink: LanLinkMetrics.fromNativeMap(map),
         );
 
       default:
@@ -278,6 +282,7 @@ class DirectNativeBridge {
         missingWifiPermission: raw['missingWifiPermission'] == true,
         missingBlePermission: raw['missingBlePermission'] == true,
         locationServiceEnabled: raw['locationServiceEnabled'] as bool? ?? true,
+        lanLink: LanLinkMetrics.fromNativeMap(raw),
       );
     } on MissingPluginException {
       return LocalRadioCapabilities.fallbackForPlatform(currentPlatform());

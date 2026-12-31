@@ -7,6 +7,8 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/storage/atomic_file_writer.dart';
+
 /// Immutable cryptographic identity for this Daphq installation.
 class DeviceIdentity {
   /// 16-char lowercase hex identifier derived from the certificate fingerprint.
@@ -66,10 +68,14 @@ class DeviceIdentityService {
     final certFile = File(p.join(dir.path, _certFileName));
     final keyFile = File(p.join(dir.path, _keyFileName));
 
-    if (certFile.existsSync() && keyFile.existsSync()) {
-      try {
-        final certPem = await certFile.readAsString();
-        final keyPem = await keyFile.readAsString();
+    try {
+      final certPem = await AtomicFileWriter.readStringRecoveringBackup(
+        certFile,
+      );
+      final keyPem = await AtomicFileWriter.readStringRecoveringBackup(
+        keyFile,
+      );
+      if (certPem != null && keyPem != null) {
         final derBytes = decodePemBody(certPem);
         if (derBytes.isNotEmpty && keyPem.contains('PRIVATE KEY')) {
           final fingerprint = fingerprintFromDerBytes(derBytes);
@@ -83,9 +89,9 @@ class DeviceIdentityService {
           identity.createServerContext();
           return identity;
         }
-      } catch (_) {
-        // Corrupted identity files will be cleanly regenerated below.
       }
+    } catch (_) {
+      // Corrupted identity files will be cleanly regenerated below.
     }
 
     final pair = CryptoUtils.generateEcKeyPair(curve: 'prime256v1');
@@ -105,8 +111,8 @@ class DeviceIdentityService {
     );
     final keyPem = CryptoUtils.encodeEcPrivateKeyToPem(priv);
 
-    await _atomicWrite(certFile, certPem);
-    await _atomicWrite(keyFile, keyPem);
+    await AtomicFileWriter.writeString(certFile, certPem);
+    await AtomicFileWriter.writeString(keyFile, keyPem);
 
     final derBytes = decodePemBody(certPem);
     final fingerprint = fingerprintFromDerBytes(derBytes);
@@ -252,38 +258,5 @@ class DeviceIdentityService {
       message: msg,
       signatureB64: senderProof,
     );
-  }
-
-  static Future<void> _atomicWrite(File target, String contents) async {
-    final tmp = File('${target.path}.tmp');
-    await tmp.writeAsString(contents, flush: true);
-    try {
-      tmp.renameSync(target.path);
-    } on FileSystemException {
-      final bak = File('${target.path}.bak');
-      if (bak.existsSync()) {
-        try {
-          bak.deleteSync();
-        } catch (_) {}
-      }
-      if (target.existsSync()) {
-        target.renameSync(bak.path);
-      }
-      try {
-        tmp.renameSync(target.path);
-        if (bak.existsSync()) {
-          try {
-            bak.deleteSync();
-          } catch (_) {}
-        }
-      } catch (e) {
-        if (!target.existsSync() && bak.existsSync()) {
-          try {
-            bak.renameSync(target.path);
-          } catch (_) {}
-        }
-        rethrow;
-      }
-    }
   }
 }

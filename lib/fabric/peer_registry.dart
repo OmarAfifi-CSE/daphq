@@ -124,6 +124,7 @@ class PeerRegistry {
             ? incomingFp.substring(0, 16)
             : null,
         caps: caps,
+        lanLink: discovery.lanLink,
         isTrusted: false,
         lastSeenLan: timestamp,
       );
@@ -161,6 +162,7 @@ class PeerRegistry {
       bleAddress: existing?.bleAddress,
       rssi: existing?.rssi,
       caps: caps,
+      lanLink: discovery.lanLink,
       isTrusted: trusted,
       lastSeenLan: timestamp,
       lastSeenBle: existing?.lastSeenBle,
@@ -177,6 +179,7 @@ class PeerRegistry {
         existing.fingerprintPrefix != updated.fingerprintPrefix ||
         existing.bleAddress != updated.bleAddress ||
         existing.caps != updated.caps ||
+        existing.lanLink != updated.lanLink ||
         existing.isTrusted != updated.isTrusted;
 
     _peers[key] = updated;
@@ -252,6 +255,7 @@ class PeerRegistry {
       bleAddress: bleAddress,
       rssi: rssi ?? existing?.rssi,
       caps: beacon.caps,
+      lanLink: existing?.lanLink,
       isTrusted: trusted,
       lastSeenLan: existing?.lastSeenLan,
       lastSeenBle: timestamp,
@@ -288,7 +292,7 @@ class PeerRegistry {
       upsertLanDiscovery(discovery, now: timestamp);
       return;
     }
-    if (existing.lanIp != discovery.ip) {
+    if (existing.lanIp != discovery.ip || existing.lanLink != discovery.lanLink) {
       upsertLanDiscovery(discovery, now: timestamp);
       return;
     }
@@ -325,6 +329,7 @@ class PeerRegistry {
       if ((peer.hasLan && !lanFresh) || (peer.hasBle && !bleFresh)) {
         _peers[key] = peer.copyWith(
           lanIp: lanFresh ? () => peer.lanIp : () => null,
+          lanLink: lanFresh ? () => peer.lanLink : () => null,
           lastSeenLan: lanFresh ? () => peer.lastSeenLan : () => null,
           bleAddress: bleFresh ? () => peer.bleAddress : () => null,
           rssi: bleFresh ? () => peer.rssi : () => null,
@@ -347,6 +352,7 @@ class PeerRegistry {
       if (peer.hasBle) {
         _peers[key] = peer.copyWith(
           lanIp: () => null,
+          lanLink: () => null,
           lastSeenLan: () => null,
         );
       } else {

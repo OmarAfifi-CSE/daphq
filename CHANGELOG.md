@@ -1,8 +1,39 @@
 # Changelog
 
-Complete version history of **Daphq**, covering every release from **v1.0.0** through **v3.1.0**, verified directly against the codebase changes in each release.
+Complete version history of **Daphq**, covering every release from **v1.0.0** through **v3.2.0**, verified directly against the codebase changes in each release.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
+
+---
+
+## [3.2.0] (`3.2.0+12`)
+
+Major transfer-engine performance, resumability, High-Speed LAN intelligence, and Clean Architecture release over `v3.1.0`: adds automatic resumable transfers on unexpected drops, speed-aware routing for Gigabit Ethernet & Wi-Fi 6E/7 networks while preserving `v3.1.0` Direct 5GHz priority on standard Wi-Fi, eliminates per-chunk buffer churn with rotating buffer pools and tiny-file prefetching, reorganizes the codebase into zero-cycle layered modules with hardened 120 FPS UI, and expands automated coverage to **221 passing tests**.
+
+### Added
+
+* **Automatic Resumable Transfers (`TransferResumeStore`, `SenderController`, `ReceiverController`):**
+  * Retains verified `.daphq-partial` progress alongside crash-safe atomic `.daphq-resume` manifests on unexpected network drops (using fast head/mid/tail 64 KB SHA-256 fingerprints and automatic 24-hour TTL cleanup), letting single-file and multi-file folder transfers pick up right where they left off on retry while keeping explicit **Cancel** immediate cleanup intact.
+* **Speed-Aware High-Speed LAN / Wi-Fi 6E & 7 Routing (`SmartLinkEvaluator`, `daphq_direct_win.cpp`, `DirectFabricHandler.kt`):**
+  * Reports real Windows NDIS/WLAN and Android `WifiInfo`/Ethernet link speed, band, and Wi-Fi generation via additive `LanLinkMetrics` telemetry.
+  * Keeps transfers on encrypted **High-Speed LAN** only when OS telemetry on both peers positively confirms a faster link (`>= 1GbE Ethernet ↔ Ethernet`, `>= 1GbE Ethernet ↔ Wi-Fi 6+ >= 1200 Mbps`, or `Wi-Fi 6E/7 >= 2400 Mbps` on both sides) — strictly preserving `v3.1.0` Direct 5GHz priority on standard Wi-Fi routers and unknown/older peers.
+  * Surfaces **`High-Speed LAN • Encrypted`** / **`High-Speed LAN`** route badges in `DeviceTransferMenu` and `TransferProgressView`.
+
+### Changed & Improved
+
+* **High-Throughput Transfer Engine & Tiny-File Pipeline (`lib/protocol/`):**
+  * Replaced per-chunk heap allocations with flush-safe rotating buffer pools (`SenderFrameBufferPool`, `ReceiverPayloadBufferPool`), tuned Windows data-worker `SO_SNDBUF` to `4 MB` while preserving `TCP_NODELAY` and Android/Linux kernel auto-tuning, and added file-density-aware receiver watermarks (`16–32 MB`) plus adaptive stream scaling (fast single-stream path for small transfers `< 2 MB` to skip extra handshakes).
+  * Added bounded tiny-file read prefetching (`TinyFilePrefetcher`) sharing small slabs with sender workers to hide disk `open()` latency across multi-thousand-file folders.
+* **Clean Layered Architecture & Crash-Safe Local Storage (`lib/`):**
+  * Reorganized `lib/` into zero-cycle layered packages (`core/`, `models/`, `security/`, `fabric/`, `protocol/`, `platform/`, `services/`, `cubits/`, `views/`), decomposing `SenderController`, `ReceiverController`, `DiscoveryService`, and `TransferCubit` into focused, descriptive units (`single_stream_*`, `parallel_*`, `frame_codec`, `transfer_protocol`, etc.).
+  * Unified local store writes behind `AtomicFileWriter` with `.bak` crash recovery and a root-zone `AsyncSerialQueue` across `HistoryService`, `TrustedDevicesService`, `DeviceIdentityService`, `ReceiveFolderStore`, and `TransferResumeStore`.
+  * Decoupled `UpdateService` from UI via `UpdateDownloadController`, added back-button protection (`PopScope`) during active downloads, extracted shared glass/dialog/pill UI primitives, and hardened `OrbitalRadar` and progress animations for locked 120 FPS rendering.
+* **Expanded Automated Coverage (`test/` — 221 passing tests):**
+  * Added **23 new tests** (from 198 to 221) covering buffer pool reuse & flush isolation, tiny-file prefetching, end-to-end single-file & folder resume, SmartLink High-Speed LAN vs Direct 5GHz fail-safe routing, reproducible loopback throughput/memory benchmarks, `OrbitalRadar` 4-quadrant tap hit-testing, and `.bak` crash recovery.
+
+### Fixed
+
+* Fixed the dead 200ms server-rebind cooldown guard in `ReceiverController.startReceiver()`, duplicate stream subscription and ignored icon parameter in `DiscoveryStatusBanner`, premature text truncation in `UnifiedAddButton`, `OverlayEntry` disposal in `CustomSnackBar`, double-tap `http.Client` leaks and unhandled `IOSink.done` errors in `UpdateDownloadController`, and race guards in `AndroidShareIntakeService` and deferred picker callbacks.
 
 ---
 
