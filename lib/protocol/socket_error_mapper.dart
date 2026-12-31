@@ -9,6 +9,17 @@ void suppressUnhandledSocketDone(Socket socket) {
   unawaited(socket.done.then<void>((_) {}, onError: (_) {}));
 }
 
+/// Reads [socket.remoteAddress.address] safely without throwing synchronously
+/// when a newly accepted socket was already reset by the peer before the
+/// accept callback ran (`getpeername` -> `ENOTCONN` / `WSAENOTCONN`).
+String? trySocketRemoteIp(Socket socket) {
+  try {
+    return socket.remoteAddress.address;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Returns `true` when [e] represents a peer-initiated TCP reset or broken pipe.
 bool isSocketPeerReset(SocketException e) {
   final osError = e.osError?.errorCode;

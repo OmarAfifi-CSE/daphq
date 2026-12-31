@@ -13,6 +13,7 @@ import '../security/device_identity_service.dart';
 import 'parallel_file_target.dart';
 import 'parallel_receive_session.dart';
 import 'receive_path_planner.dart';
+import 'receiver_isolate_worker.dart';
 import 'single_stream_receiver.dart';
 import 'transfer_protocol.dart';
 import 'transfer_resume_store.dart';
@@ -42,7 +43,15 @@ class ReceiverController {
   IOSink? _activeSink;
   String? _activePartialPath;
   final Set<String> _activePartialPaths = <String>{};
+  static const int _maxConcurrentInboundHandshakes = 12;
+  int _inFlightInboundHandshakes = 0;
+  int _inFlightLargeHeaderReads = 0;
   ParallelReceiveSession? _activeV2Session;
+  ReceiverIsolateHandle? _activeIsolateReceiver;
+  Future<ParallelReceiveSession> Function()? _fallbackSessionBuilder;
+  bool Function()? _isFallbackStillValid;
+  bool Function()? _isFallbackExplicitCancel;
+  Future<ParallelReceiveSession?>? _fallbackActivationFuture;
   bool _hasActiveTransfer = false;
   bool? _activeTransferIsPrivateDirect;
   void Function()? _activeAuthDismissCallback;
@@ -120,6 +129,7 @@ class ReceiverController {
     int resumeMinFileBytes = daphqResumeMinFileBytes,
     int resumeMinSavedBytes = daphqResumeMinSavedBytes,
     Duration resumeTtl = daphqResumeDefaultTtl,
+    bool useBackgroundIsolate = true,
   }) async {
     _isCancelled = false;
     _cancelReason = null;
@@ -181,6 +191,12 @@ class ReceiverController {
       final Stream<Socket> rawAcceptStream = _secureServer ?? _plainServer!;
       final Stream<Socket> acceptStream = rawAcceptStream.handleError((_) {});
       await for (final Socket client in acceptStream) {
+        if (_inFlightInboundHandshakes >= _maxConcurrentInboundHandshakes) {
+          suppressUnhandledSocketDone(client);
+          client.destroy();
+          continue;
+        }
+        _inFlightInboundHandshakes++;
         unawaited(
           _dispatchAcceptedSocket(
             client: client,
@@ -205,6 +221,7 @@ class ReceiverController {
             resumeMinFileBytes: resumeMinFileBytes,
             resumeMinSavedBytes: resumeMinSavedBytes,
             resumeTtl: resumeTtl,
+            useBackgroundIsolate: useBackgroundIsolate,
           ),
         );
       }
@@ -263,6 +280,7 @@ class ReceiverController {
     int resumeMinFileBytes = daphqResumeMinFileBytes,
     int resumeMinSavedBytes = daphqResumeMinSavedBytes,
     Duration resumeTtl = daphqResumeDefaultTtl,
+    bool useBackgroundIsolate = true,
     void Function()? onDone,
   }) async {
     if (_hasActiveTransfer ||
@@ -379,6 +397,7 @@ class ReceiverController {
           'v': 2,
           'role': 'reverse_control',
           'dataAuth': true,
+          'tlsDataPortCap': true,
           if (reverseAuthToken != null && reverseAuthToken.isNotEmpty) 'reverseToken': reverseAuthToken,
           if (localIdentity != null) 'receiverPeerId': localIdentity.peerId,
           if (localIdentity != null) 'receiverFp': localIdentity.certFingerprint,
@@ -440,6 +459,7 @@ class ReceiverController {
         resumeMinFileBytes: resumeMinFileBytes,
         resumeMinSavedBytes: resumeMinSavedBytes,
         resumeTtl: resumeTtl,
+        useBackgroundIsolate: useBackgroundIsolate,
         reverseConnectTarget: (
           ip: senderIp,
           port: port,
@@ -509,18 +529,46 @@ class ReceiverController {
     required int resumeMinFileBytes,
     required int resumeMinSavedBytes,
     required Duration resumeTtl,
+    required bool useBackgroundIsolate,
   }) async {
     try {
       client.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
 
     suppressUnhandledSocketDone(client);
+    final String? clientIp = trySocketRemoteIp(client);
+    bool handshakeSlotReleased = false;
+    bool largeHeaderSlotHeld = false;
+    void releaseHandshakeSlot() {
+      if (largeHeaderSlotHeld) {
+        largeHeaderSlotHeld = false;
+        if (_inFlightLargeHeaderReads > 0) _inFlightLargeHeaderReads--;
+      }
+      if (!handshakeSlotReleased) {
+        handshakeSlotReleased = true;
+        if (_inFlightInboundHandshakes > 0) _inFlightInboundHandshakes--;
+      }
+    }
+
+    if (clientIp == null) {
+      releaseHandshakeSlot();
+      client.destroy();
+      return;
+    }
+
     final reader = BufferedSocketReader(client);
     try {
+      final bool allowLargeHeader =
+          !_hasActiveTransfer && _inFlightLargeHeaderReads < 2;
+      if (allowLargeHeader) {
+        _inFlightLargeHeaderReads++;
+        largeHeaderSlotHeld = true;
+      }
       final headerResult = await reader.readJsonHeader(
-        maxHeaderBytes: 32 * 1024 * 1024,
+        maxHeaderBytes: allowLargeHeader ? 32 * 1024 * 1024 : 64 * 1024,
         timeout: const Duration(seconds: AppConstants.transferTimeoutSeconds),
       );
+      releaseHandshakeSlot();
       if (headerResult == null) {
         client.destroy();
         return;
@@ -528,12 +576,27 @@ class ReceiverController {
 
       final Map<String, dynamic> header = headerResult.header;
       if (header['role'] == 'data') {
-        final session = _activeV2Session;
+        ParallelReceiveSession? session = _activeV2Session;
+        if (session == null && _fallbackActivationFuture != null) {
+          try {
+            session = await _fallbackActivationFuture;
+          } catch (_) {}
+        }
+        final isolateReceiver = _activeIsolateReceiver;
+        if (session == null &&
+            isolateReceiver != null &&
+            isolateReceiver.matchesFallbackDataHeader(
+              remoteIp: clientIp,
+              sessionId: header['sessionId'] as String?,
+              dataToken: header['dataToken'] as String?,
+            )) {
+          session = await _activateMainFallbackSession();
+        }
         final String? sid = header['sessionId'] as String?;
         final bool ipAllowed =
             session?.expectedPeerIp == null ||
             session!.expectedPeerIp!.isEmpty ||
-            client.remoteAddress.address == session.expectedPeerIp;
+            clientIp == session.expectedPeerIp;
         final bool tokenAllowed =
             session?.expectedDataToken == null ||
             session!.expectedDataToken!.isEmpty ||
@@ -547,7 +610,10 @@ class ReceiverController {
             client.write(
               '${jsonEncode({'status': 'REJECTED', 'reason': 'INVALID_SESSION'})}\n',
             );
-            await client.flush();
+            await client.flush().timeout(
+              const Duration(milliseconds: 250),
+              onTimeout: () {},
+            );
           } catch (_) {}
           client.destroy();
           return;
@@ -576,7 +642,10 @@ class ReceiverController {
           client.write(
             '${jsonEncode({'status': 'REJECTED', 'reason': 'BUSY'})}\n',
           );
-          await client.flush();
+          await client.flush().timeout(
+            const Duration(milliseconds: 250),
+            onTimeout: () {},
+          );
           client.destroy();
         } catch (_) {}
         return;
@@ -613,23 +682,33 @@ class ReceiverController {
         resumeMinFileBytes: resumeMinFileBytes,
         resumeMinSavedBytes: resumeMinSavedBytes,
         resumeTtl: resumeTtl,
+        useBackgroundIsolate: useBackgroundIsolate,
       );
     } on FormatException catch (e) {
+      releaseHandshakeSlot();
       if (e.message == 'HEADER_TOO_LARGE') {
         try {
           client.write(
             '${jsonEncode({'status': 'REJECTED', 'reason': 'HEADER_TOO_LARGE'})}\n',
           );
-          await client.flush();
+          await client.flush().timeout(
+            const Duration(milliseconds: 250),
+            onTimeout: () {},
+          );
           client.destroy();
         } catch (_) {}
-        currentPhase = TransferPhase.idle;
-        onUpdate(TransferModel(status: '', phase: TransferPhase.idle));
+        if (!_hasActiveTransfer) {
+          currentPhase = TransferPhase.idle;
+          onUpdate(TransferModel(status: '', phase: TransferPhase.idle));
+        }
       } else {
         client.destroy();
       }
     } catch (_) {
+      releaseHandshakeSlot();
       client.destroy();
+    } finally {
+      releaseHandshakeSlot();
     }
   }
 
@@ -697,9 +776,15 @@ class ReceiverController {
       return;
     }
 
+    final String? senderIp = trySocketRemoteIp(client);
+    if (senderIp == null) {
+      client.destroy();
+      return;
+    }
+
     final req = DirectControlRequest(
       requestId: requestId,
-      senderIp: client.remoteAddress.address,
+      senderIp: senderIp,
       senderPeerId: senderPeerId!,
       senderDeviceName: senderDeviceName,
       senderFingerprint: senderFp,
@@ -748,6 +833,7 @@ class ReceiverController {
     required int resumeMinFileBytes,
     required int resumeMinSavedBytes,
     required Duration resumeTtl,
+    required bool useBackgroundIsolate,
     ({
       String ip,
       int port,
@@ -761,10 +847,14 @@ class ReceiverController {
     int received = 0;
     int totalResumedBytes = 0;
     bool explicitRemoteCancel = false;
+    bool controlDisconnected = false;
+    bool preserveFallbackResumePartials = false;
+    Object? controlDropError;
     final Completer<void> remoteCancelCompleter = Completer<void>();
     String? originalName;
     final Stopwatch stopwatch = Stopwatch();
     ParallelReceiveSession? v2Session;
+    ReceiverIsolateHandle? isolateReceiver;
 
     final List<Future<void>> closeFutures = [];
     try {
@@ -772,7 +862,12 @@ class ReceiverController {
       originalName = metadata['fileName']?.toString();
       _currentSenderDeviceName =
           metadata['senderDeviceName']?.toString() ?? 'the other device';
-      final String expectedControlPeerIp = client.remoteAddress.address;
+      final String? peerIp =
+          trySocketRemoteIp(client) ?? reverseConnectTarget?.ip;
+      if (peerIp == null || peerIp.isEmpty) {
+        throw const SocketException('Connection reset before session start');
+      }
+      final String expectedControlPeerIp = peerIp;
       final bool isPrivateDirectLink =
           SmartLinkEvaluator.isPrivateDirectLinkIp(expectedControlPeerIp) ||
           (isPrivateDirectLinkForPeer?.call(expectedControlPeerIp) ?? false) ||
@@ -865,7 +960,7 @@ class ReceiverController {
           await (onRequestAuthV2 != null
                   ? onRequestAuthV2(
                       TransferAuthRequest(
-                        senderIp: client.remoteAddress.address,
+                        senderIp: expectedControlPeerIp,
                         senderDeviceName:
                             _currentSenderDeviceName ?? 'Unknown Device',
                         fileCount: rawFiles.isNotEmpty
@@ -881,7 +976,7 @@ class ReceiverController {
                     )
                   : (onRequestAuth != null
                         ? onRequestAuth(
-                            client.remoteAddress.address,
+                            expectedControlPeerIp,
                             _currentSenderDeviceName ?? 'Unknown Device',
                             rawFiles.isNotEmpty
                                 ? rawFiles.length
@@ -1003,12 +1098,17 @@ class ReceiverController {
       if (acceptedStreams > 1 && sessionId != null) {
         final bool allowPlainFastDataPort =
             !isTlsConnection || isPrivateDirectLink;
+        final bool senderSupportsTlsDataPort =
+            metadata['tlsDataPortCap'] == true;
         if (reverseConnectTarget == null &&
             isTlsConnection &&
             metadata['dataAuth'] == true) {
           readyDataToken = generateTransferSessionId();
         }
-        v2Session = await _buildV2Session(
+
+        Future<ParallelReceiveSession> buildMainV2Session({
+          required bool bindPlainFastData,
+        }) => _buildV2Session(
           sessionId: sessionId,
           expectedControlPeerIp: expectedControlPeerIp,
           readyDataToken: readyDataToken,
@@ -1023,14 +1123,168 @@ class ReceiverController {
           alreadyFinalizedIndices: alreadyFinalizedIndices,
           resumeMinFileBytes: resumeMinFileBytes,
           resumeMinSavedBytes: resumeMinSavedBytes,
-          allowPlainFastDataPort:
-              reverseConnectTarget == null && allowPlainFastDataPort,
+          allowPlainFastDataPort: bindPlainFastData,
           speedTracker: speedTracker,
           onBytesReceived: (deltaBytes) => received += deltaBytes,
           onUpdate: onUpdate,
           receivedBytesProvider: () => received,
         );
-        _activeV2Session = v2Session;
+
+        ReceiverIsolateMode? isolateMode;
+        Map<String, dynamic>? reverseDialConfig;
+        if (useBackgroundIsolate) {
+          if (reverseConnectTarget != null) {
+            final int? metaFastDataPort = (metadata['dataPort'] as num?)
+                ?.toInt();
+            final int? metaTlsDataPort = (metadata['tlsDataPort'] as num?)
+                ?.toInt();
+            final String? metaDataToken = (metadata['dataToken'] as String?)
+                ?.trim();
+            final bool isPrivateReverseTarget =
+                !reverseConnectTarget.useTls ||
+                SmartLinkEvaluator.isPrivateDirectLinkIp(
+                  reverseConnectTarget.ip,
+                ) ||
+                (isPrivateDirectLinkProvider?.call() ?? false);
+            final bool useFastRawData =
+                isPrivateReverseTarget &&
+                metaFastDataPort != null &&
+                metaFastDataPort > 0;
+            if (!useFastRawData &&
+                reverseConnectTarget.useTls &&
+                (reverseConnectTarget.expectedFingerprint == null ||
+                    reverseConnectTarget.expectedFingerprint!.isEmpty)) {
+              throw const HandshakeException(
+                'Reverse data workers require a pinned sender certificate',
+              );
+            }
+            isolateMode = ReceiverIsolateMode.reverseDial;
+            reverseDialConfig = <String, dynamic>{
+              'ip': reverseConnectTarget.ip,
+              'primaryPort': reverseConnectTarget.port,
+              'useTls': reverseConnectTarget.useTls,
+              'expectedFingerprint': reverseConnectTarget.expectedFingerprint,
+              'reverseToken': reverseConnectTarget.reverseToken,
+              'fastDataPort': useFastRawData ? metaFastDataPort : null,
+              'tlsDataPort': (!useFastRawData && reverseConnectTarget.useTls)
+                  ? metaTlsDataPort
+                  : null,
+              'metaDataToken': metaDataToken,
+            };
+          } else if (allowPlainFastDataPort) {
+            isolateMode = ReceiverIsolateMode.bindPlain;
+          } else if (isTlsConnection &&
+              localIdentity != null &&
+              senderSupportsTlsDataPort) {
+            isolateMode = ReceiverIsolateMode.bindTls;
+          }
+        }
+
+        if (isolateMode != null) {
+          final bool isDesktop =
+              Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+          try {
+            isolateReceiver = await ReceiverIsolateHandle.spawn(
+              mode: isolateMode,
+              sessionId: sessionId,
+              expectedControlPeerIp: expectedControlPeerIp,
+              readyDataToken: readyDataToken,
+              acceptedStreams: acceptedStreams,
+              rawFiles: rawFiles,
+              saveDirectory: saveDirectory,
+              initialCreatedDirs: createdDirs,
+              totalExpectedBytes: totalExpectedBytes,
+              totalResumedBytes: totalResumedBytes,
+              resumeOffsets: resumeOffsets,
+              alreadyFinalizedIndices: alreadyFinalizedIndices,
+              resumeMinFileBytes: resumeMinFileBytes,
+              resumeMinSavedBytes: resumeMinSavedBytes,
+              isDesktop: isDesktop,
+              certificatePem: isolateMode == ReceiverIsolateMode.bindTls
+                  ? localIdentity?.certificatePem
+                  : null,
+              privateKeyPem: isolateMode == ReceiverIsolateMode.bindTls
+                  ? localIdentity?.privateKeyPem
+                  : null,
+              reverseDialConfig: reverseDialConfig,
+              onProgress: (deltaBytes, activeFileName) {
+                if (_isCancelled || _isActiveTransferCancelled) return;
+                received += deltaBytes;
+                speedTracker.recordBytes(deltaBytes, activeFileName, (
+                  speed,
+                  name,
+                ) {
+                  onUpdate(
+                    TransferModel(
+                      speed: speed,
+                      transferred: received / 1024 / 1024,
+                      fileName: name,
+                      status: 'Receiving files...',
+                      totalSize: totalSizeMB,
+                      progress: totalExpectedBytes > 0
+                          ? received / totalExpectedBytes
+                          : 0.0,
+                      phase: TransferPhase.receiving,
+                    ),
+                  );
+                });
+              },
+              onFinalizing: () {
+                if (_isCancelled || _isActiveTransferCancelled) return;
+                currentPhase = TransferPhase.finalizing;
+                onUpdate(
+                  TransferModel(
+                    status: 'Finishing up...',
+                    transferred: received / 1024 / 1024,
+                    totalSize: totalSizeMB,
+                    progress: 1.0,
+                    fileName: originalName ?? '',
+                    phase: TransferPhase.finalizing,
+                  ),
+                );
+              },
+              onPartialAdded: _activePartialPaths.add,
+              onPartialRemoved: _activePartialPaths.remove,
+            );
+            _activeIsolateReceiver = isolateReceiver;
+            _fallbackActivationFuture = null;
+            _fallbackSessionBuilder = reverseConnectTarget == null
+                ? () => buildMainV2Session(bindPlainFastData: false)
+                : null;
+            _isFallbackStillValid = () =>
+                !_isCancelled &&
+                !_isActiveTransferCancelled &&
+                !explicitRemoteCancel &&
+                !controlDisconnected;
+            _isFallbackExplicitCancel = () =>
+                _isCancelled ||
+                _isActiveTransferCancelled ||
+                explicitRemoteCancel;
+            if (_isCancelled || _isActiveTransferCancelled) {
+              await isolateReceiver.abort(retainForResume: false);
+              throw _activeTransferCancelReason ??
+                  _cancelReason ??
+                  'Transfer Cancelled';
+            }
+          } catch (_) {
+            if (_isCancelled || _isActiveTransferCancelled) {
+              rethrow;
+            }
+            isolateReceiver = null;
+            _activeIsolateReceiver = null;
+            _fallbackSessionBuilder = null;
+            _isFallbackStillValid = null;
+            _isFallbackExplicitCancel = null;
+          }
+        }
+
+        if (isolateReceiver == null) {
+          v2Session = await buildMainV2Session(
+            bindPlainFastData:
+                reverseConnectTarget == null && allowPlainFastDataPort,
+          );
+          _activeV2Session = v2Session;
+        }
       }
 
       String? receiverProof;
@@ -1070,7 +1324,9 @@ class ReceiverController {
             _cancelReason ??
             'Transfer Cancelled';
       }
-      final int? readyFastDataPort = v2Session?.fastDataServer?.port;
+      final int? readyFastDataPort =
+          isolateReceiver?.dataPort ?? v2Session?.fastDataServer?.port;
+      final int? readyTlsDataPort = isolateReceiver?.tlsDataPort;
       final Map<String, int>? readyResumeOffsets = resumeOffsets.isEmpty
           ? null
           : <String, int>{
@@ -1083,6 +1339,7 @@ class ReceiverController {
             if (requestedVersion >= 2) 'v': 2,
             if (requestedVersion >= 2) 'streams': acceptedStreams,
             if (readyFastDataPort != null && readyFastDataPort > 0) 'dataPort': readyFastDataPort,
+            if (readyTlsDataPort != null && readyTlsDataPort > 0) 'tlsDataPort': readyTlsDataPort,
             if (readyDataToken != null && readyDataToken.isNotEmpty) 'dataToken': readyDataToken,
             'resumeOffsets': ?readyResumeOffsets,
             if (readyFreqMhz != null && readyFreqMhz > 0) 'freqMhz': readyFreqMhz,
@@ -1112,32 +1369,175 @@ class ReceiverController {
         throw 'Sender disconnected before starting.';
       }
 
-      if (v2Session != null) {
-        await _executeV2Receive(
-          client: client,
-          reader: reader,
-          activeV2: v2Session,
-          sessionId: sessionId!,
-          metadata: metadata,
-          rawFiles: rawFiles,
-          acceptedStreams: acceptedStreams,
-          saveDirectory: saveDirectory,
-          createdDirs: createdDirs,
-          closeFutures: closeFutures,
-          totalSizeMB: totalSizeMB,
-          originalName: originalName,
-          reverseConnectTarget: reverseConnectTarget,
-          isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
-          onRemoteCancel: () {
-            explicitRemoteCancel = true;
-            if (!remoteCancelCompleter.isCompleted) {
-              remoteCancelCompleter.complete();
+      if (isolateReceiver != null || v2Session != null) {
+        final activeIso = isolateReceiver;
+        bool startedControlDrain = false;
+
+        void ensureControlDrainStarted() {
+          if (startedControlDrain) return;
+          startedControlDrain = true;
+          unawaited(
+            reader.drainLines(
+              onLine: (line) {
+                try {
+                  final decoded = jsonDecode(line);
+                  if (decoded is Map && decoded['status'] == 'REJECTED') {
+                    explicitRemoteCancel = true;
+                    if (!remoteCancelCompleter.isCompleted) {
+                      remoteCancelCompleter.complete();
+                    }
+                    unawaited(_activeV2Session?.abort(retainForResume: false));
+                    unawaited(
+                      _activeIsolateReceiver?.abort(retainForResume: false),
+                    );
+                  }
+                } catch (_) {}
+              },
+              onError: (err) {
+                controlDisconnected = true;
+                controlDropError ??= err;
+                final curV2 = _activeV2Session;
+                final curIso = _activeIsolateReceiver;
+                if (curV2 != null && !curV2.completedCleanly) {
+                  if (!_isCancelled &&
+                      !_isActiveTransferCancelled &&
+                      !explicitRemoteCancel &&
+                      err is SocketException) {
+                    curV2.notifyWriteError(err);
+                  }
+                  final bool retain =
+                      !_isCancelled &&
+                      !_isActiveTransferCancelled &&
+                      !explicitRemoteCancel &&
+                      (err is SocketException || err is TimeoutException);
+                  unawaited(curV2.abort(retainForResume: retain));
+                }
+                if (curIso != null && !curIso.completedCleanly) {
+                  final bool retain =
+                      !_isCancelled &&
+                      !_isActiveTransferCancelled &&
+                      !explicitRemoteCancel &&
+                      (err is SocketException || err is TimeoutException);
+                  unawaited(
+                    curIso.abort(
+                      retainForResume: retain,
+                      isUserCancel: false,
+                      causeError: err,
+                    ),
+                  );
+                }
+              },
+              onDone: () {
+                controlDisconnected = true;
+                final curV2 = _activeV2Session;
+                final curIso = _activeIsolateReceiver;
+                final bool retain =
+                    !_isCancelled &&
+                    !_isActiveTransferCancelled &&
+                    !explicitRemoteCancel;
+                if (curV2 != null && !curV2.completedCleanly) {
+                  unawaited(curV2.abort(retainForResume: retain));
+                }
+                if (curIso != null && !curIso.completedCleanly) {
+                  unawaited(
+                    curIso.abort(
+                      retainForResume: retain,
+                      isUserCancel: false,
+                    ),
+                  );
+                }
+              },
+            ),
+          );
+        }
+
+        ensureControlDrainStarted();
+
+        if (activeIso != null) {
+          activeIso.start();
+          int lastKeepaliveTick = activeIso.progressTick;
+          final Timer isoKeepaliveTimer = Timer.periodic(
+            const Duration(seconds: 5),
+            (_) {
+              if (_isCancelled ||
+                  _isActiveTransferCancelled ||
+                  activeIso.aborted) {
+                return;
+              }
+              final currentTick = activeIso.progressTick;
+              if (currentTick == lastKeepaliveTick) return;
+              lastKeepaliveTick = currentTick;
+              try {
+                client.write('{"s":"k"}\n');
+              } catch (_) {}
+            },
+          );
+          try {
+            final outcome = await activeIso.awaitCompletion();
+            if (outcome.fallbackToMain) {
+              final pendingFallback = _fallbackActivationFuture;
+              if (pendingFallback != null) {
+                v2Session = await pendingFallback;
+              }
+              v2Session ??= _activeV2Session;
+              if (v2Session == null) {
+                // Keep `isolateReceiver` non-null across throw so `catch`
+                // deletes pre-seeded `.daphq-partial` + `.daphq-resume` on
+                // explicit cancel or preserves resume on control drop.
+                if (explicitRemoteCancel ||
+                    _isCancelled ||
+                    _isActiveTransferCancelled) {
+                  throw _activeTransferCancelReason ??
+                      _cancelReason ??
+                      'Transfer Cancelled';
+                }
+                preserveFallbackResumePartials = true;
+                throw controlDropError ??
+                    const SocketException(
+                      'Control connection closed during transfer',
+                    );
+              }
+              if (identical(_activeIsolateReceiver, activeIso)) {
+                _activeIsolateReceiver = null;
+              }
+              isolateReceiver = null;
+            } else {
+              if (outcome.totalReceivedBytes > received) {
+                received = outcome.totalReceivedBytes;
+              }
             }
-          },
-          isExplicitRemoteCancel: () => explicitRemoteCancel,
-          receivedBytesProvider: () => received,
-          onUpdate: onUpdate,
-        );
+          } finally {
+            isoKeepaliveTimer.cancel();
+          }
+        }
+
+        if (v2Session != null) {
+          await _executeV2Receive(
+            client: client,
+            reader: reader,
+            activeV2: v2Session,
+            sessionId: sessionId!,
+            metadata: metadata,
+            rawFiles: rawFiles,
+            acceptedStreams: acceptedStreams,
+            saveDirectory: saveDirectory,
+            createdDirs: createdDirs,
+            closeFutures: closeFutures,
+            totalSizeMB: totalSizeMB,
+            originalName: originalName,
+            reverseConnectTarget: reverseConnectTarget,
+            isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
+            onRemoteCancel: () {
+              explicitRemoteCancel = true;
+              if (!remoteCancelCompleter.isCompleted) {
+                remoteCancelCompleter.complete();
+              }
+            },
+            isExplicitRemoteCancel: () => explicitRemoteCancel,
+            receivedBytesProvider: () => received,
+            onUpdate: onUpdate,
+          );
+        }
       } else {
         await SingleStreamReceiver.receive(
           reader: reader,
@@ -1201,6 +1601,8 @@ class ReceiverController {
           !_isActiveTransferCancelled &&
           finalizedEmptyDirs is List &&
           finalizedEmptyDirs.isNotEmpty) {
+        int createdEmptyDirCount = 0;
+        DateTime lastEmptyDirKeepalive = DateTime.now();
         for (final dirEntry in finalizedEmptyDirs) {
           if (_isCancelled || _isActiveTransferCancelled) {
             throw _activeTransferCancelReason ??
@@ -1216,6 +1618,15 @@ class ReceiverController {
               !FileSystemEntity.isFileSync(dirPath)) {
             await Directory(dirPath).create(recursive: true);
             createdDirs.add(dirPath);
+            createdEmptyDirCount++;
+            if (createdEmptyDirCount % 64 == 0 ||
+                DateTime.now().difference(lastEmptyDirKeepalive).inSeconds >=
+                    5) {
+              lastEmptyDirKeepalive = DateTime.now();
+              try {
+                client.write('{"s":"k"}\n');
+              } catch (_) {}
+            }
           }
         }
       }
@@ -1263,7 +1674,19 @@ class ReceiverController {
         ),
       );
     } catch (e) {
-      if (v2Session != null && !v2Session.completedCleanly) {
+      final pendingFallback = _fallbackActivationFuture;
+      if (pendingFallback != null) {
+        try {
+          final built = await pendingFallback;
+          if (built != null) {
+            v2Session ??= built;
+          }
+        } catch (_) {}
+      }
+      v2Session ??= _activeV2Session;
+
+      if ((v2Session != null && !v2Session.completedCleanly) ||
+          (isolateReceiver != null && !isolateReceiver.completedCleanly)) {
         if (!_isCancelled &&
             !_isActiveTransferCancelled &&
             !explicitRemoteCancel &&
@@ -1283,7 +1706,25 @@ class ReceiverController {
             !_isActiveTransferCancelled &&
             !explicitRemoteCancel &&
             isNetworkDrop;
-        await v2Session.abort(retainForResume: retainForResume);
+        final bool isExplicitCancel =
+            _isCancelled || _isActiveTransferCancelled || explicitRemoteCancel;
+        if (v2Session != null && !v2Session.completedCleanly) {
+          await v2Session.abort(retainForResume: retainForResume);
+        }
+        if (isolateReceiver != null && !isolateReceiver.completedCleanly) {
+          await isolateReceiver.abort(
+            retainForResume: retainForResume,
+            isUserCancel: isExplicitCancel,
+          );
+          // If explicit cancel arrived after isolate already retained partials,
+          // delete those retained partials and manifests immediately.
+          if (!retainForResume &&
+              isolateReceiver.retainedPartialPaths.isNotEmpty) {
+            for (final partial in isolateReceiver.retainedPartialPaths) {
+              await TransferResumeStore.deletePartialAndManifest(partial);
+            }
+          }
+        }
       }
 
       _emitSessionError(
@@ -1297,11 +1738,34 @@ class ReceiverController {
     } finally {
       try {
         onAuthDismissed?.call();
+        final pendingFallback = _fallbackActivationFuture;
+        if (pendingFallback != null) {
+          try {
+            final built = await pendingFallback;
+            if (built != null) {
+              v2Session ??= built;
+            }
+          } catch (_) {}
+        }
+        v2Session ??= _activeV2Session;
         if (_activeSink != null) {
           try {
             await _activeSink!.close();
           } catch (_) {}
           _activeSink = null;
+        }
+        if (isolateReceiver != null && !isolateReceiver.completedCleanly) {
+          await isolateReceiver.abort(
+            retainForResume:
+                !_isCancelled &&
+                !_isActiveTransferCancelled &&
+                !explicitRemoteCancel &&
+                isolateReceiver.abortedForResume,
+            isUserCancel:
+                _isCancelled ||
+                _isActiveTransferCancelled ||
+                explicitRemoteCancel,
+          );
         }
         if (v2Session != null && !v2Session.completedCleanly) {
           if (!v2Session.aborted) {
@@ -1319,7 +1783,24 @@ class ReceiverController {
           await Future.wait(closeFutures.map((f) => f.catchError((_) {})));
           closeFutures.clear();
         }
+        final bool keepRetainedPartials =
+            !_isCancelled &&
+            !_isActiveTransferCancelled &&
+            !explicitRemoteCancel &&
+            (preserveFallbackResumePartials ||
+                (isolateReceiver?.abortedForResume ?? false) ||
+                (v2Session?.abortedForResume ?? false));
+        final Set<String> preservedPartials = keepRetainedPartials
+            ? (isolateReceiver?.retainedPartialPaths ?? const <String>{})
+            : const <String>{};
         for (final partial in _activePartialPaths.toList()) {
+          if (keepRetainedPartials &&
+              (preservedPartials.contains(partial) ||
+                  File(
+                    TransferResumeStore.manifestPathForPartial(partial),
+                  ).existsSync())) {
+            continue;
+          }
           await SingleStreamReceiver.safeDeleteFileAsync(partial);
         }
         _activePartialPaths.clear();
@@ -1334,6 +1815,13 @@ class ReceiverController {
       if (identical(_activeV2Session, v2Session)) {
         _activeV2Session = null;
       }
+      if (identical(_activeIsolateReceiver, isolateReceiver)) {
+        _activeIsolateReceiver = null;
+      }
+      _fallbackSessionBuilder = null;
+      _isFallbackStillValid = null;
+      _isFallbackExplicitCancel = null;
+      _fallbackActivationFuture = null;
       _activeAuthDismissCallback = null;
       _activeClient = null;
       _activeClientReader = null;
@@ -1496,6 +1984,7 @@ class ReceiverController {
           onPartialFinalized: _activePartialPaths.remove,
           ensureParentDir: ensureV2ParentDir,
           onBytesWritten: (bytes) => session.releaseWriteBudget(bytes),
+          onDiskActivity: () => session.recordDiskActivity(),
           onPayloadConsumed: bufferPool.release,
           onPumpStarted: () => session.onPumpStarted(),
           onPumpFinished: () => session.onPumpFinished(),
@@ -1551,7 +2040,9 @@ class ReceiverController {
         session.fastDataServer = fastSrv;
         session.fastDataSub = fastSrv.listen(
           (Socket dataClient) {
-            if (dataClient.remoteAddress.address != expectedControlPeerIp) {
+            suppressUnhandledSocketDone(dataClient);
+            final String? remoteIp = trySocketRemoteIp(dataClient);
+            if (remoteIp == null || remoteIp != expectedControlPeerIp) {
               dataClient.destroy();
               return;
             }
@@ -1585,7 +2076,10 @@ class ReceiverController {
                     dataClient.write(
                       '${jsonEncode({'status': 'REJECTED', 'reason': 'INVALID_SESSION'})}\n',
                     );
-                    await dataClient.flush();
+                    await dataClient.flush().timeout(
+                      const Duration(milliseconds: 250),
+                      onTimeout: () {},
+                    );
                   } catch (_) {}
                   await dataReader.cancel();
                   dataClient.destroy();
@@ -1637,6 +2131,7 @@ class ReceiverController {
     required int Function() receivedBytesProvider,
     required Function(TransferModel) onUpdate,
   }) async {
+    bool isFinalizingOnDisk = false;
     int lastKeepaliveTick = activeV2.progressTick;
     final Timer keepaliveTimer = Timer.periodic(const Duration(seconds: 5), (
       _,
@@ -1645,7 +2140,7 @@ class ReceiverController {
         return;
       }
       final currentTick = activeV2.progressTick;
-      if (currentTick == lastKeepaliveTick) return;
+      if (currentTick == lastKeepaliveTick && !isFinalizingOnDisk) return;
       lastKeepaliveTick = currentTick;
       try {
         client.write('{"s":"k"}\n');
@@ -1655,6 +2150,7 @@ class ReceiverController {
     try {
       if (reverseConnectTarget != null) {
         final int? fastDataPort = (metadata['dataPort'] as num?)?.toInt();
+        final int? tlsDataPort = (metadata['tlsDataPort'] as num?)?.toInt();
         final String? metaDataToken = (metadata['dataToken'] as String?)
             ?.trim();
         final bool isPrivateReverseTarget =
@@ -1671,24 +2167,87 @@ class ReceiverController {
             'Reverse data workers require a pinned sender certificate',
           );
         }
+        final int? dedicatedFastPort = useFastRawData ? fastDataPort : null;
+        final int? dedicatedTlsPort =
+            (!useFastRawData && reverseConnectTarget.useTls)
+            ? tlsDataPort
+            : null;
+        final bool hasDedicatedPort =
+            (dedicatedFastPort != null && dedicatedFastPort > 0) ||
+            (dedicatedTlsPort != null && dedicatedTlsPort > 0);
+        Completer<bool>? portElection;
+        if (hasDedicatedPort) {
+          portElection = Completer<bool>();
+          unawaited(portElection.future.catchError((_) => false));
+        }
+
         for (var w = 0; w < acceptedStreams; w++) {
           final workerIdx = w;
           unawaited(() async {
             Socket? workerSocket;
             try {
-              workerSocket = await connectFastDataWithTlsFallback(
-                host: reverseConnectTarget.ip,
-                primaryPort: reverseConnectTarget.port,
-                useTls: reverseConnectTarget.useTls,
-                timeout: const Duration(seconds: 15),
-                expectedPeerFingerprint:
-                    reverseConnectTarget.expectedFingerprint,
-                fastDataPort: useFastRawData ? fastDataPort : null,
-                isAborted: () =>
-                    activeV2.aborted ||
-                    _isCancelled ||
-                    _isActiveTransferCancelled,
-              );
+              bool isAbortedCheck() =>
+                  activeV2.aborted ||
+                  _isCancelled ||
+                  _isActiveTransferCancelled;
+              if (portElection != null) {
+                final Completer<bool> election = portElection;
+                if (workerIdx == 0) {
+                  try {
+                    final elected = await connectFastDataWithElection(
+                      host: reverseConnectTarget.ip,
+                      primaryPort: reverseConnectTarget.port,
+                      useTls: reverseConnectTarget.useTls,
+                      timeout: const Duration(seconds: 15),
+                      expectedPeerFingerprint:
+                          reverseConnectTarget.expectedFingerprint,
+                      fastDataPort: dedicatedFastPort,
+                      tlsDataPort: dedicatedTlsPort,
+                      isAborted: isAbortedCheck,
+                      allowFallbackToPrimary: true,
+                    );
+                    workerSocket = elected.socket;
+                    if (!election.isCompleted) {
+                      election.complete(elected.usedDedicatedPort);
+                    }
+                  } catch (e) {
+                    if (!election.isCompleted) {
+                      election.completeError(e);
+                    }
+                    rethrow;
+                  }
+                } else {
+                  final bool useDedicated = await election.future;
+                  if (isAbortedCheck()) {
+                    throw 'Transfer Cancelled';
+                  }
+                  final elected = await connectFastDataWithElection(
+                    host: reverseConnectTarget.ip,
+                    primaryPort: reverseConnectTarget.port,
+                    useTls: reverseConnectTarget.useTls,
+                    timeout: const Duration(seconds: 15),
+                    expectedPeerFingerprint:
+                        reverseConnectTarget.expectedFingerprint,
+                    fastDataPort: useDedicated ? dedicatedFastPort : null,
+                    tlsDataPort: useDedicated ? dedicatedTlsPort : null,
+                    isAborted: isAbortedCheck,
+                    allowFallbackToPrimary: false,
+                  );
+                  workerSocket = elected.socket;
+                }
+              } else {
+                final elected = await connectFastDataWithElection(
+                  host: reverseConnectTarget.ip,
+                  primaryPort: reverseConnectTarget.port,
+                  useTls: reverseConnectTarget.useTls,
+                  timeout: const Duration(seconds: 15),
+                  expectedPeerFingerprint:
+                      reverseConnectTarget.expectedFingerprint,
+                  isAborted: isAbortedCheck,
+                  allowFallbackToPrimary: false,
+                );
+                workerSocket = elected.socket;
+              }
               workerSocket.write(
                 '${jsonEncode({
                   'v': 2,
@@ -1699,7 +2258,7 @@ class ReceiverController {
                   if (metaDataToken != null && metaDataToken.isNotEmpty) 'dataToken': metaDataToken,
                 })}\n',
               );
-              await workerSocket.flush();
+              await workerSocket.flush().timeout(const Duration(seconds: 5));
               final sock = workerSocket;
               workerSocket = null;
               await activeV2.runWorkerConnection(
@@ -1727,45 +2286,6 @@ class ReceiverController {
           }());
         }
       }
-
-      unawaited(
-        reader.drainLines(
-          onLine: (line) {
-            try {
-              final decoded = jsonDecode(line);
-              if (decoded is Map && decoded['status'] == 'REJECTED') {
-                onRemoteCancel();
-                unawaited(activeV2.abort(retainForResume: false));
-              }
-            } catch (_) {}
-          },
-          onError: (err) {
-            if (!activeV2.completedCleanly) {
-              if (!_isCancelled &&
-                  !_isActiveTransferCancelled &&
-                  !isExplicitRemoteCancel() &&
-                  err is SocketException) {
-                activeV2.notifyWriteError(err);
-              }
-              final bool retain =
-                  !_isCancelled &&
-                  !_isActiveTransferCancelled &&
-                  !isExplicitRemoteCancel() &&
-                  (err is SocketException || err is TimeoutException);
-              unawaited(activeV2.abort(retainForResume: retain));
-            }
-          },
-          onDone: () {
-            if (!activeV2.completedCleanly) {
-              final bool retain =
-                  !_isCancelled &&
-                  !_isActiveTransferCancelled &&
-                  !isExplicitRemoteCancel();
-              unawaited(activeV2.abort(retainForResume: retain));
-            }
-          },
-        ),
-      );
 
       await activeV2.awaitWorkers(
         idleConnectTimeout: Duration(
@@ -1807,6 +2327,7 @@ class ReceiverController {
       );
 
       try {
+        isFinalizingOnDisk = true;
         await activeV2.finalizeAndVerify();
       } catch (e) {
         if (!_isCancelled &&
@@ -2128,6 +2649,53 @@ class ReceiverController {
     await finishClose();
   }
 
+  Future<ParallelReceiveSession?> _activateMainFallbackSession() {
+    final existing = _fallbackActivationFuture;
+    if (existing != null) return existing;
+    final builder = _fallbackSessionBuilder;
+    final iso = _activeIsolateReceiver;
+    final bool stillValid = _isFallbackStillValid?.call() ?? true;
+    if (!stillValid ||
+        _isCancelled ||
+        _isActiveTransferCancelled ||
+        builder == null ||
+        iso == null ||
+        iso.hasConnectedWorker) {
+      return Future<ParallelReceiveSession?>.value(_activeV2Session);
+    }
+    final future = () async {
+      // Await the isolate's confirmed non-destructive handoff before opening
+      // disk targets on the main isolate so pre-existing resumed partials are
+      // never touched and split-brain is impossible.
+      final bool handedOff = await iso.requestMainFallbackHandoff();
+      if (!handedOff) {
+        return null;
+      }
+      if (!(_isFallbackStillValid?.call() ?? true) ||
+          _isCancelled ||
+          _isActiveTransferCancelled ||
+          !identical(_activeIsolateReceiver, iso)) {
+        return null;
+      }
+      final session = await builder();
+      if (!(_isFallbackStillValid?.call() ?? true) ||
+          _isCancelled ||
+          _isActiveTransferCancelled ||
+          !identical(_activeIsolateReceiver, iso)) {
+        if (_isFallbackExplicitCancel?.call() ?? true) {
+          await session.abort(retainForResume: false);
+        } else {
+          await session.disposeForHandoff();
+        }
+        return null;
+      }
+      _activeV2Session = session;
+      return session;
+    }();
+    _fallbackActivationFuture = future;
+    return future;
+  }
+
   void _abortActiveControlAndWorkers({String rejectionReason = 'CANCELLED'}) {
     _activeAuthDismissCallback?.call();
 
@@ -2143,6 +2711,7 @@ class ReceiverController {
     }
 
     unawaited(_activeV2Session?.abort(retainForResume: false));
+    unawaited(_activeIsolateReceiver?.abort(retainForResume: false));
 
     unawaited(_activeClientReader?.cancel());
     _activeClientReader = null;

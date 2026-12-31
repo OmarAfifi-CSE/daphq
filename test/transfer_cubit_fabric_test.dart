@@ -183,6 +183,7 @@ class _FakeSenderController extends SenderController {
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
     Duration flushTimeout = const Duration(seconds: 60),
+    bool useBackgroundIsolate = true,
   }) async {
     final idx = ++callCount;
     lastTargetIp = targetIp;
@@ -304,6 +305,7 @@ class _FakeReceiverController extends ReceiverController {
     int resumeMinFileBytes = daphqResumeMinFileBytes,
     int resumeMinSavedBytes = daphqResumeMinSavedBytes,
     Duration resumeTtl = daphqResumeDefaultTtl,
+    bool useBackgroundIsolate = true,
   }) async {
     lastTlsContext = tlsContext;
     capturedOnUpdate = onUpdate;
@@ -347,6 +349,7 @@ class _FakeReceiverController extends ReceiverController {
     int resumeMinFileBytes = daphqResumeMinFileBytes,
     int resumeMinSavedBytes = daphqResumeMinSavedBytes,
     Duration resumeTtl = daphqResumeDefaultTtl,
+    bool useBackgroundIsolate = true,
     void Function()? onDone,
   }) async {
     capturedOnUpdate = onUpdate;

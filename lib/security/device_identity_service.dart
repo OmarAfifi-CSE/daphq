@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/storage/atomic_file_writer.dart';
+import 'cert_fingerprint.dart' as cert_fp;
 
 /// Immutable cryptographic identity for this Daphq installation.
 class DeviceIdentity {
@@ -136,9 +137,8 @@ class DeviceIdentityService {
   }
 
   /// Computes the lowercase SHA-256 hex digest of raw certificate DER bytes.
-  static String fingerprintFromDerBytes(List<int> derBytes) {
-    return sha256.convert(derBytes).toString().toLowerCase();
-  }
+  static String fingerprintFromDerBytes(List<int> derBytes) =>
+      cert_fp.fingerprintFromDerBytes(derBytes);
 
   /// Computes a symmetric, order-independent 4-digit SAS verification code
   /// from two peers' certificate SHA-256 hex fingerprints.
@@ -159,9 +159,8 @@ class DeviceIdentityService {
     return (value % 10000).toString().padLeft(4, '0');
   }
 
-  static String fingerprintFromCertificate(X509Certificate cert) {
-    return fingerprintFromDerBytes(cert.der);
-  }
+  static String fingerprintFromCertificate(X509Certificate cert) =>
+      cert_fp.fingerprintFromCertificate(cert);
 
   static String buildAuthProofMessage({
     required String sessionId,
