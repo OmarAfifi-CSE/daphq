@@ -192,7 +192,7 @@ screenButtons.forEach((button, index) => {
 
       if (data.tag_name) {
         if (versionEyebrow) {
-          versionEyebrow.textContent = `${data.tag_name.toUpperCase()} · WINDOWS & ANDROID · 5GHZ WI-FI`;
+          versionEyebrow.textContent = `${data.tag_name.toUpperCase()} · WINDOWS & ANDROID · 5GHZ & HIGH-SPEED LAN`;
         }
         if (releaseNote) {
           releaseNote.textContent = `Latest release ${data.tag_name} · Hosted cleanly on GitHub Releases`;

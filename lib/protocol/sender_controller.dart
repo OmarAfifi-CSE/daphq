@@ -10,6 +10,7 @@ import '../core/app_constants.dart';
 import '../fabric/smart_link_evaluator.dart';
 import '../models/transfer_model.dart';
 import '../security/device_identity_service.dart';
+import 'sender_isolate_worker.dart';
 import 'single_stream_sender.dart';
 import 'tiny_file_prefetcher.dart';
 import 'transfer_manifest_builder.dart';
@@ -40,7 +41,12 @@ class SenderController {
   SecureServerSocket? _reverseSecureServer;
   ServerSocket? _reverseFastDataServer;
   Completer<
-    ({Socket socket, BufferedSocketReader reader, bool peerSupportsDataAuth})?
+    ({
+      Socket socket,
+      BufferedSocketReader reader,
+      bool peerSupportsDataAuth,
+      bool peerSupportsTlsDataPort,
+    })?
   >?
   _reverseControlCompleter;
   Completer<Map<String, dynamic>>? _activeReadyCompleter;
@@ -83,6 +89,7 @@ class SenderController {
     void Function(int frequencyMhz)? onPeerReportedFrequency,
     Future<bool> Function(String actualFingerprint)? onVerifyPeerFingerprint,
     Duration flushTimeout = const Duration(seconds: 60),
+    bool useBackgroundIsolate = true,
   }) async {
     final int myTransferSeq = ++_activeTransferSeq;
     _fireActiveAbortListeners();
@@ -127,11 +134,18 @@ class SenderController {
         ListQueue<Completer<Socket>>();
     final List<Socket> localReverseUnclaimedData = <Socket>[];
     Completer<
-      ({Socket socket, BufferedSocketReader reader, bool peerSupportsDataAuth})?
+      ({
+        Socket socket,
+        BufferedSocketReader reader,
+        bool peerSupportsDataAuth,
+        bool peerSupportsTlsDataPort,
+      })?
     >?
     localReverseControlCompleter;
     Completer<Map<String, dynamic>>? localReadyCompleter;
     Completer<void>? localDoneCompleter;
+    SenderIsolateHandle? activeIsolateHandle;
+    void Function(int deltaBytes, String fileName)? activeProgressSink;
     final Stopwatch stopwatch = Stopwatch();
     int sentBytes = 0;
     int resumedBytes = 0;
@@ -203,6 +217,7 @@ class SenderController {
         if (isV2Requested) 'sessionId': sessionId,
         if (isV2Requested) 'streams': requestedStreams,
         if (isV2Requested) 'dataAuth': true,
+        if (isV2Requested) 'tlsDataPortCap': true,
         if (localIdentity != null) 'senderPeerId': localIdentity.peerId,
         if (localIdentity != null) 'senderFp': localIdentity.certFingerprint,
         'fileName': originalName,
@@ -244,6 +259,7 @@ class SenderController {
               Socket socket,
               BufferedSocketReader reader,
               bool peerSupportsDataAuth,
+              bool peerSupportsTlsDataPort,
             })?
           >();
       reverseControlCompleter.future.catchError((_) => null);
@@ -364,21 +380,32 @@ class SenderController {
 
         reverseAcceptSub = acceptStream.listen(
           (incoming) {
-            incoming.setOption(SocketOption.tcpNoDelay, true);
+            suppressUnhandledSocketDone(incoming);
+            try {
+              incoming.setOption(SocketOption.tcpNoDelay, true);
+            } catch (_) {}
             _dispatchReverseIncomingSocket(
               incoming: incoming,
               expectedSessionId: sessionId,
               expectedReverseToken: reverseAuthToken,
               expectedPeerIpProvider: () => expectedReversePeerIp,
               expectedDataTokenProvider: () => reverseDataToken,
-              onControlConnected: (sock, reader, peerSupportsDataAuth) {
-                if (!reverseControlCompleter.isCompleted &&
+              onControlConnected: (
+                sock,
+                reader,
+                peerSupportsDataAuth,
+                peerSupportsTlsDataPort,
+              ) {
+                final String? remoteIp = trySocketRemoteIp(sock);
+                if (remoteIp != null &&
+                    !reverseControlCompleter.isCompleted &&
                     !isTransferAborted()) {
-                  expectedReversePeerIp = sock.remoteAddress.address;
+                  expectedReversePeerIp = remoteIp;
                   reverseControlCompleter.complete((
                     socket: sock,
                     reader: reader,
                     peerSupportsDataAuth: peerSupportsDataAuth,
+                    peerSupportsTlsDataPort: peerSupportsTlsDataPort,
                   ));
                 } else {
                   unawaited(reader.cancel());
@@ -391,12 +418,27 @@ class SenderController {
                   sock.destroy();
                   return;
                 }
+                final iso = activeIsolateHandle;
+                if (iso != null && iso.hasConnectedWorker) {
+                  unawaited(reader.cancel());
+                  sock.destroy();
+                  return;
+                }
+                if (localReverseDataWaiters.isEmpty &&
+                    localReverseUnclaimedData.length >= requestedStreams) {
+                  unawaited(reader.cancel());
+                  sock.destroy();
+                  return;
+                }
                 auxiliaryReaders.add(reader);
                 _deliverReverseDataSocket(
                   sock,
                   waiters: localReverseDataWaiters,
                   unclaimed: localReverseUnclaimedData,
                 );
+                if (iso != null && !iso.hasConnectedWorker) {
+                  iso.abortForMainFallback();
+                }
               },
             );
           },
@@ -413,67 +455,124 @@ class SenderController {
         }
         controlSocket = ctrl.socket;
         controlReader = ctrl.reader;
-        final String controlPeerIp = controlSocket.remoteAddress.address;
+        final String controlPeerIp =
+            trySocketRemoteIp(controlSocket) ?? expectedReversePeerIp ?? '';
         expectedReversePeerIp = controlPeerIp;
 
         final bool allowPlainReverseFastData =
             !useTls ||
             SmartLinkEvaluator.isPrivateDirectLinkIp(controlPeerIp) ||
             (isPrivateDirectLinkProvider?.call() ?? false);
+        final bool allowReverseTlsIsolateData =
+            !allowPlainReverseFastData &&
+            useTls &&
+            ctrl.peerSupportsTlsDataPort &&
+            localIdentity != null;
         if (isV2Requested &&
             requestedStreams > 1 &&
-            allowPlainReverseFastData) {
+            (allowPlainReverseFastData || allowReverseTlsIsolateData)) {
           if (useTls && ctrl.peerSupportsDataAuth) {
             reverseDataToken = generateTransferSessionId();
             metadata['dataToken'] = reverseDataToken;
           }
-          try {
-            final fastSrv = await ServerSocket.bind(
-              InternetAddress.anyIPv4,
-              0,
-              shared: true,
-            );
-            localReverseFastDataServer = fastSrv;
-            if (myTransferSeq == _activeTransferSeq) {
-              _reverseFastDataServer = fastSrv;
-            }
-            reverseFastAcceptSub = fastSrv.listen(
-              (Socket incoming) {
-                if (isTransferAborted() ||
-                    incoming.remoteAddress.address != controlPeerIp) {
-                  incoming.destroy();
-                  return;
+          bool boundInIsolate = false;
+          if (useBackgroundIsolate) {
+            try {
+              final handle = await SenderIsolateHandle.spawnReverseBind(
+                bindTls: !allowPlainReverseFastData,
+                sessionId: sessionId,
+                expectedPeerIp: controlPeerIp,
+                expectedReverseToken: reverseAuthToken,
+                expectedDataToken: reverseDataToken,
+                maxStreams: requestedStreams,
+                certificatePem: localIdentity?.certificatePem,
+                privateKeyPem: localIdentity?.privateKeyPem,
+                onProgress: (delta, name) =>
+                    activeProgressSink?.call(delta, name),
+              );
+              activeIsolateHandle = handle;
+              localAbortListeners.add(
+                () => handle.abort(reason: activeAbortError().toString()),
+              );
+              localKeepaliveListeners.add(handle.notifyKeepalive);
+              if (isTransferAborted()) {
+                handle.abort(reason: activeAbortError().toString());
+                throw activeAbortError();
+              }
+              if (handle.boundPort != null && handle.boundPort! > 0) {
+                if (handle.boundIsTls) {
+                  metadata['tlsDataPort'] = handle.boundPort;
+                } else {
+                  metadata['dataPort'] = handle.boundPort;
                 }
-                _dispatchReverseIncomingSocket(
-                  incoming: incoming,
-                  expectedSessionId: sessionId,
-                  expectedReverseToken: reverseAuthToken,
-                  expectedPeerIpProvider: () => controlPeerIp,
-                  expectedDataTokenProvider: () => reverseDataToken,
-                  onControlConnected: (sock, rdr, _) {
-                    unawaited(rdr.cancel());
-                    sock.destroy();
-                  },
-                  onDataWorkerConnected: (workerIdx, sock, rdr) {
-                    if (isTransferAborted()) {
+                boundInIsolate = true;
+              }
+            } catch (_) {
+              final stale = activeIsolateHandle;
+              activeIsolateHandle = null;
+              if (stale != null) {
+                unawaited(stale.ensureDisposed());
+              }
+              if (isTransferAborted()) {
+                rethrow;
+              }
+            }
+          }
+          if (!boundInIsolate && allowPlainReverseFastData) {
+            try {
+              final fastSrv = await ServerSocket.bind(
+                InternetAddress.anyIPv4,
+                0,
+                shared: true,
+              );
+              localReverseFastDataServer = fastSrv;
+              if (myTransferSeq == _activeTransferSeq) {
+                _reverseFastDataServer = fastSrv;
+              }
+              reverseFastAcceptSub = fastSrv.listen(
+                (Socket incoming) {
+                  suppressUnhandledSocketDone(incoming);
+                  final String? remoteIp = trySocketRemoteIp(incoming);
+                  if (isTransferAborted() ||
+                      remoteIp == null ||
+                      remoteIp != controlPeerIp ||
+                      (localReverseDataWaiters.isEmpty &&
+                          localReverseUnclaimedData.length >=
+                              requestedStreams)) {
+                    incoming.destroy();
+                    return;
+                  }
+                  _dispatchReverseIncomingSocket(
+                    incoming: incoming,
+                    expectedSessionId: sessionId,
+                    expectedReverseToken: reverseAuthToken,
+                    expectedPeerIpProvider: () => controlPeerIp,
+                    expectedDataTokenProvider: () => reverseDataToken,
+                    onControlConnected: (sock, rdr, _, _) {
                       unawaited(rdr.cancel());
                       sock.destroy();
-                      return;
-                    }
-                    auxiliaryReaders.add(rdr);
-                    _deliverReverseDataSocket(
-                      sock,
-                      waiters: localReverseDataWaiters,
-                      unclaimed: localReverseUnclaimedData,
-                    );
-                  },
-                );
-              },
-              onError: (_) {},
-              cancelOnError: false,
-            );
-            metadata['dataPort'] = fastSrv.port;
-          } catch (_) {}
+                    },
+                    onDataWorkerConnected: (workerIdx, sock, rdr) {
+                      if (isTransferAborted()) {
+                        unawaited(rdr.cancel());
+                        sock.destroy();
+                        return;
+                      }
+                      auxiliaryReaders.add(rdr);
+                      _deliverReverseDataSocket(
+                        sock,
+                        waiters: localReverseDataWaiters,
+                        unclaimed: localReverseUnclaimedData,
+                      );
+                    },
+                  );
+                },
+                onError: (_) {},
+                cancelOnError: false,
+              );
+              metadata['dataPort'] = fastSrv.port;
+            } catch (_) {}
+          }
         }
       } else {
         final bool isDirectLink = directFrequencyProvider != null;
@@ -706,6 +805,8 @@ class SenderController {
       final int acceptedStreams =
           ((readyResponse['streams'] as num?)?.toInt() ?? 1).clamp(1, 4);
       final int? readyDataPort = (readyResponse['dataPort'] as num?)?.toInt();
+      final int? readyTlsDataPort =
+          (readyResponse['tlsDataPort'] as num?)?.toInt();
       final String? readyDataToken = (readyResponse['dataToken'] as String?)
           ?.trim();
       final int? readyFreqMhz = (readyResponse['freqMhz'] as num?)?.toInt();
@@ -788,34 +889,171 @@ class SenderController {
         });
       }
 
+      activeProgressSink = reportBytesSent;
+
+      if (isTransferAborted()) {
+        throw activeAbortError();
+      }
+
       if (negotiatedVersion >= 2 && acceptedStreams > 1) {
-        await _runV2WorkerPool(
-          fileList: fileList,
-          totalSizeBytes: totalSizeBytes.toInt(),
-          nonEmptyFileCount: nonEmptyFileCount,
-          acceptedStreams: acceptedStreams,
-          resumeOffsets: resumeOffsets,
-          listenForReverseReceiver: listenForReverseReceiver,
-          targetIp: targetIp,
-          port: port,
-          useTls: useTls,
-          observedPeerFp: observedPeerFp,
-          sessionId: sessionId,
-          readyDataPort: readyDataPort,
-          readyDataToken: readyDataToken,
-          isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
-          localReverseUnclaimedData: localReverseUnclaimedData,
-          localReverseDataWaiters: localReverseDataWaiters,
-          localWorkerSockets: localWorkerSockets,
-          doneCompleter: doneCompleter,
-          controlAbortErrorProvider: () => controlAbortError,
-          isTransferAborted: isTransferAborted,
-          activeAbortError: activeAbortError,
-          fireLocalAbortListeners: fireLocalAbortListeners,
-          flushWithTimeout: flushWithTimeout,
-          reportBytesSent: reportBytesSent,
-        );
+        bool completedInIsolate = false;
+        final bool isDesktop =
+            Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
+        if (useBackgroundIsolate) {
+          if (listenForReverseReceiver) {
+            final reverseHandle = activeIsolateHandle;
+            if (reverseHandle != null) {
+              if (localReverseUnclaimedData.isNotEmpty &&
+                  !reverseHandle.hasConnectedWorker) {
+                reverseHandle.abortForMainFallback();
+                await reverseHandle.ensureDisposed();
+                activeIsolateHandle = null;
+              } else {
+                reverseHandle.startReverse(
+                  fileList: fileList,
+                  totalSizeBytes: totalSizeBytes.toInt(),
+                  nonEmptyFileCount: nonEmptyFileCount,
+                  acceptedStreams: acceptedStreams,
+                  resumeOffsets: resumeOffsets,
+                  isDesktop: isDesktop,
+                  flushTimeoutMs: flushTimeout.inMilliseconds,
+                );
+                try {
+                  final outcome = await reverseHandle.awaitCompletion();
+                  if (!outcome.fallbackToMain) {
+                    completedInIsolate = true;
+                  }
+                } catch (workerErr) {
+                  final Object effectiveErr =
+                      (!_isCancelled &&
+                          controlAbortError != null &&
+                          workerErr is String)
+                      ? controlAbortError!
+                      : workerErr;
+                  await _graceWaitOnPeerAbort(
+                    workerError: effectiveErr,
+                    doneCompleter: doneCompleter,
+                  );
+                  if (!identical(effectiveErr, workerErr)) {
+                    throw effectiveErr;
+                  }
+                  rethrow;
+                } finally {
+                  activeIsolateHandle = null;
+                }
+              }
+            }
+          } else {
+            final bool allowFastDataPort =
+                !useTls ||
+                (isPrivateDirectLinkProvider?.call() ?? false) ||
+                SmartLinkEvaluator.isPrivateDirectLinkIp(targetIp);
+            final bool useFastDataPort =
+                allowFastDataPort && readyDataPort != null && readyDataPort > 0;
+            SenderIsolateHandle? outboundHandle;
+            try {
+              outboundHandle = await SenderIsolateHandle.spawnOutbound(
+                fileList: fileList,
+                totalSizeBytes: totalSizeBytes.toInt(),
+                nonEmptyFileCount: nonEmptyFileCount,
+                acceptedStreams: acceptedStreams,
+                resumeOffsets: resumeOffsets,
+                targetIp: targetIp,
+                primaryPort: port,
+                useTls: useTls,
+                observedPeerFp: observedPeerFp,
+                sessionId: sessionId,
+                fastDataPort: useFastDataPort ? readyDataPort : null,
+                tlsDataPort: (!useFastDataPort && useTls)
+                    ? readyTlsDataPort
+                    : null,
+                readyDataToken: readyDataToken,
+                isDesktop: isDesktop,
+                flushTimeoutMs: flushTimeout.inMilliseconds,
+                onProgress: reportBytesSent,
+              );
+              activeIsolateHandle = outboundHandle;
+              localAbortListeners.add(
+                () =>
+                    outboundHandle?.abort(reason: activeAbortError().toString()),
+              );
+              localKeepaliveListeners.add(outboundHandle.notifyKeepalive);
+              if (isTransferAborted()) {
+                outboundHandle.abort(reason: activeAbortError().toString());
+                throw activeAbortError();
+              }
+            } catch (_) {
+              if (isTransferAborted()) {
+                rethrow;
+              }
+              if (outboundHandle != null) {
+                unawaited(outboundHandle.ensureDisposed());
+              }
+              outboundHandle = null;
+              activeIsolateHandle = null;
+            }
+            if (outboundHandle != null) {
+              try {
+                await outboundHandle.awaitCompletion();
+                completedInIsolate = true;
+              } catch (workerErr) {
+                final Object effectiveErr =
+                    (!_isCancelled &&
+                        controlAbortError != null &&
+                        workerErr is String)
+                    ? controlAbortError!
+                    : workerErr;
+                await _graceWaitOnPeerAbort(
+                  workerError: effectiveErr,
+                  doneCompleter: doneCompleter,
+                );
+                if (!identical(effectiveErr, workerErr)) {
+                  throw effectiveErr;
+                }
+                rethrow;
+              } finally {
+                activeIsolateHandle = null;
+              }
+            }
+          }
+        }
+
+        if (!completedInIsolate) {
+          await _runV2WorkerPool(
+            fileList: fileList,
+            totalSizeBytes: totalSizeBytes.toInt(),
+            nonEmptyFileCount: nonEmptyFileCount,
+            acceptedStreams: acceptedStreams,
+            resumeOffsets: resumeOffsets,
+            listenForReverseReceiver: listenForReverseReceiver,
+            targetIp: targetIp,
+            port: port,
+            useTls: useTls,
+            observedPeerFp: observedPeerFp,
+            sessionId: sessionId,
+            readyDataPort: readyDataPort,
+            readyTlsDataPort: readyTlsDataPort,
+            readyDataToken: readyDataToken,
+            isPrivateDirectLinkProvider: isPrivateDirectLinkProvider,
+            localReverseUnclaimedData: localReverseUnclaimedData,
+            localReverseDataWaiters: localReverseDataWaiters,
+            localWorkerSockets: localWorkerSockets,
+            doneCompleter: doneCompleter,
+            controlAbortErrorProvider: () => controlAbortError,
+            isTransferAborted: isTransferAborted,
+            activeAbortError: activeAbortError,
+            fireLocalAbortListeners: fireLocalAbortListeners,
+            flushWithTimeout: flushWithTimeout,
+            reportBytesSent: reportBytesSent,
+          );
+        }
       } else {
+        if (activeIsolateHandle != null) {
+          final unused = activeIsolateHandle;
+          activeIsolateHandle = null;
+          unawaited(unused.ensureDisposed());
+        }
         await pumpSingleStream(
           controlSocket: controlSocket,
           fileList: fileList,
@@ -960,6 +1198,11 @@ class SenderController {
       throw TransferSendException(terminalStatus, terminalPhase);
     } finally {
       final bool isCurrentSession = myTransferSeq == _activeTransferSeq;
+      if (activeIsolateHandle != null) {
+        final handle = activeIsolateHandle;
+        activeIsolateHandle = null;
+        unawaited(handle.ensureDisposed());
+      }
       for (final cb in localAbortListeners.toList()) {
         cb();
       }
@@ -1178,6 +1421,7 @@ class SenderController {
     required String? observedPeerFp,
     required String sessionId,
     required int? readyDataPort,
+    int? readyTlsDataPort,
     required String? readyDataToken,
     required bool Function()? isPrivateDirectLinkProvider,
     required List<Socket> localReverseUnclaimedData,
@@ -1219,6 +1463,25 @@ class SenderController {
     Object? firstWorkerError;
     bool isWorkerAborted() => isTransferAborted() || sessionAborted;
 
+    final bool allowFastDataPort =
+        !useTls ||
+        (isPrivateDirectLinkProvider?.call() ?? false) ||
+        SmartLinkEvaluator.isPrivateDirectLinkIp(targetIp);
+    final bool useFastDataPort =
+        allowFastDataPort && readyDataPort != null && readyDataPort > 0;
+    final int? dedicatedFastPort = useFastDataPort ? readyDataPort : null;
+    final int? dedicatedTlsPort = (!useFastDataPort && useTls)
+        ? readyTlsDataPort
+        : null;
+    final bool hasDedicatedPort =
+        (dedicatedFastPort != null && dedicatedFastPort > 0) ||
+        (dedicatedTlsPort != null && dedicatedTlsPort > 0);
+    Completer<bool>? portElection;
+    if (!listenForReverseReceiver && hasDedicatedPort) {
+      portElection = Completer<bool>();
+      unawaited(portElection.future.catchError((_) => false));
+    }
+
     Future<Socket> acquireWorkerSocket(int workerIdx) async {
       if (listenForReverseReceiver) {
         if (localReverseUnclaimedData.isNotEmpty) {
@@ -1239,21 +1502,68 @@ class SenderController {
         return sock;
       }
 
-      final bool allowFastDataPort =
-          !useTls ||
-          (isPrivateDirectLinkProvider?.call() ?? false) ||
-          SmartLinkEvaluator.isPrivateDirectLinkIp(targetIp);
-      final bool useFastDataPort =
-          allowFastDataPort && readyDataPort != null && readyDataPort > 0;
-      final Socket sock = await connectFastDataWithTlsFallback(
-        host: targetIp,
-        primaryPort: port,
-        useTls: useTls,
-        timeout: const Duration(seconds: AppConstants.connectionTimeoutSeconds),
-        expectedPeerFingerprint: observedPeerFp,
-        fastDataPort: useFastDataPort ? readyDataPort : null,
-        isAborted: isWorkerAborted,
-      );
+      final Socket sock;
+      if (portElection != null) {
+        final Completer<bool> election = portElection;
+        if (workerIdx == 0) {
+          try {
+            final elected = await connectFastDataWithElection(
+              host: targetIp,
+              primaryPort: port,
+              useTls: useTls,
+              timeout: const Duration(
+                seconds: AppConstants.connectionTimeoutSeconds,
+              ),
+              expectedPeerFingerprint: observedPeerFp,
+              fastDataPort: dedicatedFastPort,
+              tlsDataPort: dedicatedTlsPort,
+              isAborted: isWorkerAborted,
+              allowFallbackToPrimary: true,
+            );
+            sock = elected.socket;
+            if (!election.isCompleted) {
+              election.complete(elected.usedDedicatedPort);
+            }
+          } catch (e) {
+            if (!election.isCompleted) {
+              election.completeError(e);
+            }
+            rethrow;
+          }
+        } else {
+          final bool useDedicated = await election.future;
+          if (isWorkerAborted()) {
+            throw 'Transfer Cancelled';
+          }
+          final elected = await connectFastDataWithElection(
+            host: targetIp,
+            primaryPort: port,
+            useTls: useTls,
+            timeout: const Duration(
+              seconds: AppConstants.connectionTimeoutSeconds,
+            ),
+            expectedPeerFingerprint: observedPeerFp,
+            fastDataPort: useDedicated ? dedicatedFastPort : null,
+            tlsDataPort: useDedicated ? dedicatedTlsPort : null,
+            isAborted: isWorkerAborted,
+            allowFallbackToPrimary: false,
+          );
+          sock = elected.socket;
+        }
+      } else {
+        final elected = await connectFastDataWithElection(
+          host: targetIp,
+          primaryPort: port,
+          useTls: useTls,
+          timeout: const Duration(
+            seconds: AppConstants.connectionTimeoutSeconds,
+          ),
+          expectedPeerFingerprint: observedPeerFp,
+          isAborted: isWorkerAborted,
+          allowFallbackToPrimary: false,
+        );
+        sock = elected.socket;
+      }
       try {
         sock.write(
           '${jsonEncode({
@@ -1480,23 +1790,32 @@ class SenderController {
     }
 
     if (firstWorkerError != null) {
-      final bool workerLooksLikePeerAbort =
-          firstWorkerError is SocketException &&
-          (isSocketPeerReset(firstWorkerError as SocketException) ||
-              (firstWorkerError as SocketException).osError?.errorCode ==
-                  10053);
-      if (!_isCancelled &&
-          !_wasRejectedByReceiver &&
-          workerLooksLikePeerAbort &&
-          !doneCompleter.isCompleted) {
-        try {
-          await doneCompleter.future.timeout(const Duration(milliseconds: 150));
-        } catch (_) {}
-      }
+      await _graceWaitOnPeerAbort(
+        workerError: firstWorkerError!,
+        doneCompleter: doneCompleter,
+      );
       throw firstWorkerError!;
     }
     if (isTransferAborted()) {
       throw activeAbortError();
+    }
+  }
+
+  Future<void> _graceWaitOnPeerAbort({
+    required Object workerError,
+    required Completer<void> doneCompleter,
+  }) async {
+    final bool workerLooksLikePeerAbort =
+        workerError is SocketException &&
+        (isSocketPeerReset(workerError) ||
+            workerError.osError?.errorCode == 10053);
+    if (!_isCancelled &&
+        !_wasRejectedByReceiver &&
+        workerLooksLikePeerAbort &&
+        !doneCompleter.isCompleted) {
+      try {
+        await doneCompleter.future.timeout(const Duration(milliseconds: 150));
+      } catch (_) {}
     }
   }
 
@@ -1653,6 +1972,7 @@ class SenderController {
       Socket socket,
       BufferedSocketReader reader,
       bool peerSupportsDataAuth,
+      bool peerSupportsTlsDataPort,
     )
     onControlConnected,
     required void Function(
@@ -1683,13 +2003,22 @@ class SenderController {
       final role = res.header['role'] as String?;
       if (role == 'reverse_control') {
         final bool peerSupportsDataAuth = res.header['dataAuth'] == true;
-        onControlConnected(incoming, reader, peerSupportsDataAuth);
+        final bool peerSupportsTlsDataPort =
+            res.header['tlsDataPortCap'] == true;
+        onControlConnected(
+          incoming,
+          reader,
+          peerSupportsDataAuth,
+          peerSupportsTlsDataPort,
+        );
       } else if (role == 'data' &&
           res.header['sessionId'] == expectedSessionId) {
         final expectedIp = expectedPeerIpProvider?.call();
-        if (expectedIp != null &&
-            expectedIp.isNotEmpty &&
-            incoming.remoteAddress.address != expectedIp) {
+        final String? remoteIp = trySocketRemoteIp(incoming);
+        if (remoteIp == null ||
+            (expectedIp != null &&
+                expectedIp.isNotEmpty &&
+                remoteIp != expectedIp)) {
           await reader.cancel();
           incoming.destroy();
           return;

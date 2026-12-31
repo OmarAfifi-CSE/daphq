@@ -71,6 +71,10 @@ class ParallelReceiveSession {
     }
   }
 
+  void recordDiskActivity() {
+    _progressTick++;
+  }
+
   bool get _hasWriteBudget =>
       _pendingWriteBytes < watermarks.maxPendingWriteBytes &&
       _activeFilePumps < maxActiveFilePumps;
@@ -147,7 +151,10 @@ class ParallelReceiveSession {
     required BufferedSocketReader reader,
   }) async {
     suppressUnhandledSocketDone(socket);
-    if (aborted || isCancelled()) {
+    if (aborted ||
+        completedCleanly ||
+        isCancelled() ||
+        _connectedWorkers >= expectedStreams) {
       await reader.cancel();
       socket.destroy();
       return;
@@ -166,7 +173,7 @@ class ParallelReceiveSession {
         isCancelled: () => aborted || isCancelled(),
         bufferPool: bufferPool,
         onChunk: (int fileIndex, int offset, Uint8List payload) {
-          if (aborted || isCancelled()) {
+          if (aborted || isCancelled() || payload.isEmpty) {
             bufferPool.release(payload);
             return null;
           }
@@ -262,6 +269,35 @@ class ParallelReceiveSession {
   }
 
   bool get abortedForResume => _abortRetainedForResume;
+
+  /// Non-destructive handoff teardown used when an unused background isolate
+  /// session yields to a main-isolate fallback session on primary port 62004.
+  /// Closes sockets and frees buffers WITHOUT deleting pre-existing resumed
+  /// `.daphq-partial` / `.daphq-resume` files on disk.
+  Future<void> disposeForHandoff() async {
+    aborted = true;
+    _abortRetainedForResume = false;
+    if (!_allWorkersDone.isCompleted) {
+      _allWorkersDone.complete();
+    }
+    for (final waiter in _budgetWaiters.toList()) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
+    _budgetWaiters.clear();
+    await closeFastDataServer();
+    for (final s in _workerSockets.toList()) {
+      try {
+        s.destroy();
+      } catch (_) {}
+    }
+    _workerSockets.clear();
+    for (final target in _touchedTargets.toList(growable: false)) {
+      try {
+        await target.closeWithoutDiskCleanup();
+      } catch (_) {}
+    }
+    bufferPool.clear();
+  }
 
   Future<void> abort({bool retainForResume = false}) {
     final existing = _abortFuture;

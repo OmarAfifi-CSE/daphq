@@ -1,8 +1,42 @@
 # Changelog
 
-Complete version history of **Daphq**, covering every release from **v1.0.0** through **v3.2.0**, verified directly against the codebase changes in each release.
+Complete version history of **Daphq**, covering every release from **v1.0.0** through **v3.3.0**, verified directly against the codebase changes in each release.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
+
+---
+
+## [3.3.0] (`3.3.0+13`)
+
+Dedicated Background Isolate Data Engine, pinned multi-stream TLS 1.3 data-plane, and zero-copy instant Android file picking/sharing release over `v3.2.0`: moves all multi-stream disk I/O, framing, buffer pooling, and parallel socket pumping off the Flutter UI thread for locked 60/120 FPS responsiveness and **3.2× faster encrypted LAN throughput**, adds pinned `tlsDataPort` with zero-split-brain fallback and 100% backward compatibility with `v3.1.x`/`v3.2.x`, eliminates multi-GB Android cache-copy delays when picking or sharing local files, hardens every concurrency and LAN DoS edge case across three independent adversarial Refutation Gate rounds, upgrades Flutter/packages to `Flutter 3.50.4` / `Dart 3.14.4`, and expands automated coverage to **236 passing tests**.
+
+### Added
+
+* **Zero-Copy Instant Android File Picking & Sharing (`AndroidUriPathResolver.kt`, `NativeFilePickerHandler.kt`, `NativeShareHandler.kt`, `android_native_file_picker.dart`):**
+  * Added a 5-point verified zero-copy URI resolver (`file://`, `DocumentsContract`, `MediaStore`, Android 13–16 Photo Picker with real disk filename recovery, and kernel `/proc/self/fd` readlink with Work Profile & SD-card normalization) so picking or sharing multi-GB local files on Android stages instantaneously (`~1–2 ms`) without duplicating gigabytes into app cache or showing `"Processing files..."`.
+  * Preserves automatic `1 MB`-buffered isolated cache fallback (`daphq_shared/` / `daphq_picked/`) with live progress feedback strictly for cloud-backed or sandboxed URIs (e.g., Google Drive) and never modifies or deletes user files during cache cleanup.
+  * Eliminated premature `"Processing files..."` loading overlays while OS file/folder pickers are open, replacing them with an internal re-entrancy guard (`_isNativePickerOpen`).
+* **Dedicated Background Isolate Data Engine (`sender_isolate_worker.dart`, `receiver_isolate_worker.dart`, `isolate_transfer_codec.dart`, `cert_fingerprint.dart`):**
+  * Offloaded multi-stream v2 file reads/writes, `TinyFilePrefetcher`, `SenderFrameBufferPool`, `ReceiverPayloadBufferPool`, `ParallelReceiveSession`, `.daphq-resume` manifest persistence, and 0-byte file materialization into dedicated pure-Dart background `Isolate`s — keeping sockets and disk I/O inside the worker isolate so **zero payload bytes cross isolate boundaries** while streaming lightweight throttled progress (`100 ms`) to the UI thread.
+  * Extracted pure-Dart X.509 SHA-256 fingerprint helpers (`lib/security/cert_fingerprint.dart`) so background isolates carry zero transitive `package:flutter/` or `MethodChannel` dependencies.
+  * Measured loopback benchmarks: **3.2× faster 4-stream TLS 1.3 throughput** (`14.2 MB/s` → **`45.9 MB/s`**) with main-isolate frame gaps cut from `41 ms` to **`20 ms`** (locked 60 FPS), **`166.7 MB/s`** Direct bulk throughput, and **`1,222 files/s`** on tiny-file bursts.
+* **Pinned Multi-Stream `tlsDataPort` with All-or-Nothing Port Election (`transfer_socket_transport.dart`, `SenderController`, `ReceiverController`):**
+  * Added additive `tlsDataPortCap` negotiation inside the `v: 2` control handshake so encrypted Router LAN / High-Speed LAN transfers bind a dedicated TLS 1.3 data server inside the receiver (or reverse-bind sender) isolate, strictly pinned to `expectedPeerFingerprint`, peer IP, and TLS-exchanged `dataToken`.
+  * Implemented Worker-0 all-or-nothing port election (`connectFastDataWithElection`): Worker 0 probes the dedicated port once and pins Workers `1..N-1` to the winning port, preventing split-brain sessions if a firewall blocks the ephemeral port while guaranteeing `HandshakeException` / `TlsException` certificate mismatches **never** fall back.
+  * Preserves 100% seamless backward compatibility with older `v3.1.x` and `v3.2.x` peers (which simply omit `tlsDataPortCap` and continue using port `62004`).
+* **Optional Creator Support & Toolchain Upgrade (`InfoDialog`, `README.md`, `docs/index.html`, `pubspec.yaml`):**
+  * Added an unobtrusive **Support Project** link (`https://ko-fi.com/omarafifi`) in `InfoDialog`, `README.md`, and the official website footer.
+  * Upgraded dependencies to the latest compatible releases under **Flutter 3.50.4 / Dart 3.14.4** (`flutter_markdown_plus ^2.0.2`, `material_ui ^1.14.0`, `flutter_bloc ^9.1.4`, `path_provider ^2.1.7`, `meta ^1.19.0`).
+
+### Hardened & Fixed
+
+* **Three-Round Adversarial Refutation Gate Hardening (`lib/protocol/`):**
+  * **Stall-Proof Isolate Shutdown:** Added 5-second kill watchdogs and guaranteed `_completion` resolution in `SenderIsolateHandle.abort()`, `SenderIsolateHandle.ensureDisposed()`, and `ReceiverIsolateHandle.abort()`, eliminating permanent hangs if a worker stalls inside OS disk I/O (slow SD/USB/FUSE).
+  * **Finalized-File & 100%-Flushed Integrity:** Rejected extra/duplicate `DQC2` frames targeting already-finalized files in `ParallelFileTarget.validateAndRecordChunk()` (eliminating write-budget deadlocks), kept keepalive heartbeats (`{"s":"k"}`) flowing throughout slow-disk `finalizeAndVerify()` and `emptyDirs` creation, and finalized 100%-flushed `.daphq-partial` files cleanly on transient drops during `_raf!.close()` instead of deleting completed data.
+  * **Non-Destructive Fallback Handoff & Cancel Parity:** Awaited confirmed `requestMainFallbackHandoff()` (`disposeForHandoff()` / `closeWithoutDiskCleanup()`) before taking over on primary port `62004` so pre-existing resumed `.daphq-partial` + `.daphq-resume` files survive firewall fallback and transient control drops, while explicit Cancel or late `REJECTED` after worker EOF always cleans up both partials and manifests immediately.
+  * **Shared-LAN Crash & Flood Resilience:** Guarded every socket accept/dispatch callback with safe `trySocketRemoteIp()` (`socket_error_mapper.dart`) and `suppressUnhandledSocketDone()` to defeat immediate-RST synchronous `getpeername` crashes, capped concurrent unauthenticated port-`62004` handshakes (`64 KB` header limit during active transfers + UI phase guard on `HEADER_TOO_LARGE`), capped pre-`READY` reverse data sockets, and signalled immediate sibling teardown on `reverseDial` errors.
+* **Expanded Automated Coverage (`test/isolate_data_engine_test.dart` — 236 passing tests):**
+  * Added **15 new tests** (from 221 to 236) covering lossless isolate error codec round-trips, pure-Dart isolate import-graph enforcement, MITM `tlsDataPort` pinning, LAN TLS forward & reverse isolate transfers, `v3.3 ↔ v3.1/v3.2` compatibility, hostile firewall fallback (fresh & pre-seeded resume), mid-transfer cancel & late-`REJECTED` cleanup, control drop during handoff, finalized-file duplicate-frame rejection, 100%-flushed abort finalization, port-`62004` flood/RST resilience, and reproducible TLS throughput + UI jitter benchmarks.
 
 ---
 

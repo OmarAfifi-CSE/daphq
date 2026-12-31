@@ -25,8 +25,10 @@ class ParallelFileTarget {
   final int resumeMinSavedBytes;
   final void Function(String path) onPartialCreated;
   final void Function(String path) onPartialFinalized;
+  final void Function(String path)? onPartialRetained;
   final Future<void> Function(String dirPath) ensureParentDir;
   final void Function(int bytes)? onBytesWritten;
+  final void Function()? onDiskActivity;
   final void Function(Uint8List payload)? onPayloadConsumed;
   final void Function()? onPumpStarted;
   final void Function()? onPumpFinished;
@@ -74,8 +76,10 @@ class ParallelFileTarget {
     this.resumeMinSavedBytes = daphqResumeMinSavedBytes,
     required this.onPartialCreated,
     required this.onPartialFinalized,
+    this.onPartialRetained,
     required this.ensureParentDir,
     this.onBytesWritten,
+    this.onDiskActivity,
     this.onPayloadConsumed,
     this.onPumpStarted,
     this.onPumpFinished,
@@ -128,7 +132,10 @@ class ParallelFileTarget {
   }
 
   void validateAndRecordChunk(int offset, int length) {
-    if (_aborted || _finalized || length == 0) return;
+    if (_aborted || length == 0) return;
+    if (_finalized) {
+      throw const FormatException('Received chunk for already finalized file');
+    }
     if (_writeError != null) {
       throw _writeError!;
     }
@@ -142,12 +149,18 @@ class ParallelFileTarget {
   }
 
   void enqueueValidatedChunk(int offset, Uint8List data) {
-    if (_aborted || _finalized || data.isEmpty) {
+    if (data.isEmpty) {
       onPayloadConsumed?.call(data);
+      return;
+    }
+    if (_aborted || _finalized) {
+      onPayloadConsumed?.call(data);
+      onBytesWritten?.call(data.length);
       return;
     }
     if (_writeError != null) {
       onPayloadConsumed?.call(data);
+      onBytesWritten?.call(data.length);
       throw _writeError!;
     }
     _coalescer.enqueue(offset, data, onReplaced: onPayloadConsumed);
@@ -263,6 +276,7 @@ class ParallelFileTarget {
             await _raf!.writeFrom(part);
             _recordDiskWrittenRange(partCursor, part.length);
             partCursor += part.length;
+            onDiskActivity?.call();
           }
           if (_aborted) break;
           _writtenBytes += batch.totalBytes;
@@ -273,6 +287,7 @@ class ParallelFileTarget {
               _coalescer.isEmpty &&
               _writtenBytes == targetSize &&
               _raf != null) {
+            onDiskActivity?.call();
             await _raf!.close();
             _raf = null;
             if (_aborted) break;
@@ -348,6 +363,24 @@ class ParallelFileTarget {
     _raf = null;
     if (!_finalized && (_partialTouched || _dirEnsured)) {
       final int verifiedPrefix = flushedContiguousEnd;
+      // If 100% of bytes were already flushed to disk and only a transient
+      // network drop (`retainForResume: true`) interrupted `_raf!.close()`
+      // before `rename()`, finalize cleanly instead of deleting a completely
+      // received file!
+      if (retainForResume &&
+          targetSize > 0 &&
+          verifiedPrefix == targetSize &&
+          _writeError == null) {
+        try {
+          if (await File(partialPath).exists()) {
+            await File(partialPath).rename(targetPath);
+            await TransferResumeStore.deleteManifestOnly(partialPath);
+            _finalized = true;
+            onPartialFinalized(partialPath);
+            return;
+          }
+        } catch (_) {}
+      }
       final bool canRetain =
           retainForResume &&
           fingerprint != null &&
@@ -363,6 +396,7 @@ class ParallelFileTarget {
           verifiedOffset: verifiedPrefix,
         );
         if (saved) {
+          onPartialRetained?.call(partialPath);
           onPartialFinalized(partialPath);
           return;
         }
@@ -370,5 +404,24 @@ class ParallelFileTarget {
       await TransferResumeStore.deletePartialAndManifest(partialPath);
       onPartialFinalized(partialPath);
     }
+  }
+
+  /// Releases in-memory buffers and file handles without touching disk files
+  /// or emitting `onPartialFinalized`, used when handing off an unused isolate
+  /// session to a main-isolate fallback session on the same resumed partials.
+  Future<void> closeWithoutDiskCleanup() async {
+    _aborted = true;
+    final bufferedBytes = _coalescer.pendingBytes;
+    _coalescer.clear(onDiscard: onPayloadConsumed);
+    if (bufferedBytes > 0) {
+      onBytesWritten?.call(bufferedBytes);
+    }
+    try {
+      await _pumpCompleter?.future;
+    } catch (_) {}
+    try {
+      await _raf?.close();
+    } catch (_) {}
+    _raf = null;
   }
 }

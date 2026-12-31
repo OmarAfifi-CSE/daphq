@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/app_colors.dart';
 import '../../../core/app_constants.dart';
@@ -10,6 +11,15 @@ class InfoDialog extends StatelessWidget {
 
   static void show(BuildContext context) {
     showDialog(context: context, builder: (context) => const InfoDialog());
+  }
+
+  static Future<void> _openSupportUrl() async {
+    try {
+      await launchUrl(
+        Uri.parse(AppConstants.supportUrl),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (_) {}
   }
 
   @override
@@ -70,26 +80,57 @@ class InfoDialog extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: () => Navigator.pop(context),
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 10,
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: _openSupportUrl,
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      foregroundColor: AppColors.textSecondary,
+                    ),
+                    icon: const Icon(
+                      Icons.favorite_outline_rounded,
+                      size: 16,
+                      color: AppColors.primaryLight,
+                    ),
+                    label: const Text(
+                      AppConstants.supportAction,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
                 ),
               ),
-              child: const Text(
-                AppConstants.gotIt,
-                style: TextStyle(
-                  color: AppColors.primaryLight,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 14,
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 18,
+                    vertical: 10,
+                  ),
+                ),
+                child: const Text(
+                  AppConstants.gotIt,
+                  style: TextStyle(
+                    color: AppColors.primaryLight,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
         ],
       ),

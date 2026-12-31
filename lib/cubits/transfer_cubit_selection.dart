@@ -5,7 +5,10 @@ part of 'transfer_cubit.dart';
 extension _TransferCubitSelection on TransferCubit {
   Future<void> _addExternalFilesImpl(List<String> paths) async {
     if (paths.isEmpty) return;
-    _safeEmit(state.copyWith(isAddingFiles: true));
+    final bool showSpinner = paths.length > 20;
+    if (showSpinner) {
+      _safeEmit(state.copyWith(isAddingFiles: true));
+    }
 
     try {
       final List<String> cleanedPaths = [];
@@ -62,7 +65,9 @@ extension _TransferCubitSelection on TransferCubit {
         state.copyWith(errorMessage: 'Error adding external files: $e'),
       );
     } finally {
-      _safeEmit(state.copyWith(isAddingFiles: false));
+      if (showSpinner) {
+        _safeEmit(state.copyWith(isAddingFiles: false));
+      }
     }
   }
 
@@ -166,8 +171,22 @@ extension _TransferCubitSelection on TransferCubit {
   }
 
   Future<void> _pickItemsImpl(FileType type) async {
-    _safeEmit(state.copyWith(isAddingFiles: true));
+    if (_isNativePickerOpen) return;
+    _isNativePickerOpen = true;
     try {
+      if (Platform.isAndroid) {
+        final nativePaths = await AndroidNativeFilePicker.pickFiles(type: type);
+        if (nativePaths != null) {
+          if (nativePaths.isNotEmpty) {
+            await addSelectedPaths(
+              nativePaths,
+              showLoading: nativePaths.length > 20,
+            );
+          }
+          return;
+        }
+      }
+
       String? initialDirectory;
 
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
@@ -195,20 +214,25 @@ extension _TransferCubitSelection on TransferCubit {
       if (files.isNotEmpty) {
         await addSelectedPaths(
           files.map((file) => file.path).whereType<String>().toList(),
+          showLoading: files.length > 20,
         );
       }
     } catch (e) {
       _safeEmit(state.copyWith(errorMessage: 'Error picking files: $e'));
     } finally {
+      _isNativePickerOpen = false;
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
         await DesktopWindowHelper.focus();
       }
-      _safeEmit(state.copyWith(isAddingFiles: false));
+      if (state.isAddingFiles) {
+        _safeEmit(state.copyWith(isAddingFiles: false));
+      }
     }
   }
 
   Future<void> _pickFolderImpl() async {
-    _safeEmit(state.copyWith(isAddingFiles: true));
+    if (_isNativePickerOpen) return;
+    _isNativePickerOpen = true;
     try {
       final uri = await FilePicker.pickDirectory();
       if (uri != null) {
@@ -221,16 +245,19 @@ extension _TransferCubitSelection on TransferCubit {
             ),
           );
         } else {
-          await addSelectedPaths([path]);
+          await addSelectedPaths([path], showLoading: false);
         }
       }
     } catch (e) {
       _safeEmit(state.copyWith(errorMessage: 'Error picking folder: $e'));
     } finally {
+      _isNativePickerOpen = false;
       if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
         await DesktopWindowHelper.focus();
       }
-      _safeEmit(state.copyWith(isAddingFiles: false));
+      if (state.isAddingFiles) {
+        _safeEmit(state.copyWith(isAddingFiles: false));
+      }
     }
   }
 }

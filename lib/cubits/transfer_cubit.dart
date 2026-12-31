@@ -22,6 +22,7 @@ import '../fabric/smart_link_evaluator.dart';
 import '../models/discovery_model.dart';
 import '../models/transfer_model.dart';
 import '../platform/android_foreground_task_handler.dart';
+import '../platform/android_native_file_picker.dart';
 import '../platform/android_permission_coordinator.dart';
 import '../platform/android_share_intake_service.dart';
 import '../platform/desktop_window_helper.dart';
@@ -96,6 +97,7 @@ class TransferCubit extends Cubit<TransferState> {
   bool _isPreparingSend = false;
   int _sendSessionToken = 0;
   int _sessionRevision = 0;
+  bool _isNativePickerOpen = false;
   Future<void> _receiverUpdateChain = Future<void>.value();
   Future<void>? _pendingDirectStopFuture;
 

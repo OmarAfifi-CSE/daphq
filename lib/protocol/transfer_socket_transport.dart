@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import '../security/device_identity_service.dart';
+import '../security/cert_fingerprint.dart';
 import 'socket_error_mapper.dart';
 import 'transfer_buffer_pool.dart';
 
@@ -36,9 +36,7 @@ Future<Socket> connectTransferSocket({
     port,
     timeout: timeout,
     onBadCertificate: (X509Certificate cert) {
-      observedFingerprint = DeviceIdentityService.fingerprintFromDerBytes(
-        cert.der,
-      );
+      observedFingerprint = fingerprintFromDerBytes(cert.der);
       if (hasExpected) {
         return observedFingerprint == expectedNorm;
       }
@@ -52,7 +50,7 @@ Future<Socket> connectTransferSocket({
 
   final peerCert = secureSocket.peerCertificate;
   final actualCertFp = peerCert != null
-      ? DeviceIdentityService.fingerprintFromCertificate(peerCert)
+      ? fingerprintFromCertificate(peerCert)
       : (observedFingerprint ?? '');
   if (actualCertFp.isEmpty) {
     secureSocket.destroy();
@@ -77,19 +75,27 @@ Future<Socket> connectTransferSocket({
   return secureSocket;
 }
 
-/// Connects a v2 data worker using the plaintext Direct fast-data port when
-/// available, falling back transparently to the primary (TLS/TCP) control port
-/// if the fast-data port cannot be reached.
-Future<Socket> connectFastDataWithTlsFallback({
+/// Result of electing a data-worker port: `usedDedicatedPort` indicates
+/// whether the worker connected to `fastDataPort`/`tlsDataPort` (true) or fell
+/// back to `primaryPort` (false).
+typedef ElectedDataSocket = ({Socket socket, bool usedDedicatedPort});
+
+/// Connects a multi-stream data worker and reports which port won, enabling
+/// all-or-nothing port election (Worker 0 probes once; Workers `1..N-1` pin to
+/// the exact same winning port so dedicated-isolate vs primary-main sessions
+/// can never split-brain).
+Future<ElectedDataSocket> connectFastDataWithElection({
   required String host,
   required int primaryPort,
   required bool useTls,
   required Duration timeout,
   String? expectedPeerFingerprint,
   int? fastDataPort,
+  int? tlsDataPort,
   bool Function()? isAborted,
+  bool allowFallbackToPrimary = true,
 }) async {
-  Future<Socket> connectPrimary() async {
+  Future<ElectedDataSocket> connectPrimary() async {
     if (isAborted?.call() ?? false) {
       throw 'Transfer Cancelled';
     }
@@ -105,35 +111,105 @@ Future<Socket> connectFastDataWithTlsFallback({
       throw 'Transfer Cancelled';
     }
     tuneTransferDataSocket(sock);
-    return sock;
+    return (socket: sock, usedDedicatedPort: false);
   }
 
-  if (fastDataPort == null || fastDataPort <= 0) {
-    return connectPrimary();
-  }
-  if (isAborted?.call() ?? false) {
-    throw 'Transfer Cancelled';
-  }
-  try {
-    final fastSock = await connectTransferSocket(
-      host: host,
-      port: fastDataPort,
-      useTls: false,
-      timeout: timeout,
-    );
+  final Duration dedicatedPortTimeout = allowFallbackToPrimary
+      ? (timeout < const Duration(seconds: 3)
+            ? timeout
+            : const Duration(seconds: 3))
+      : timeout;
+
+  if (fastDataPort != null && fastDataPort > 0) {
     if (isAborted?.call() ?? false) {
-      fastSock.destroy();
       throw 'Transfer Cancelled';
     }
-    tuneTransferDataSocket(fastSock);
-    return fastSock;
-  } on SocketException {
-    if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
-    return connectPrimary();
-  } on TimeoutException {
-    if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
-    return connectPrimary();
+    try {
+      final fastSock = await connectTransferSocket(
+        host: host,
+        port: fastDataPort,
+        useTls: false,
+        timeout: dedicatedPortTimeout,
+      );
+      if (isAborted?.call() ?? false) {
+        fastSock.destroy();
+        throw 'Transfer Cancelled';
+      }
+      tuneTransferDataSocket(fastSock);
+      return (socket: fastSock, usedDedicatedPort: true);
+    } on SocketException {
+      if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
+      if (!allowFallbackToPrimary) rethrow;
+      return connectPrimary();
+    } on TimeoutException {
+      if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
+      if (!allowFallbackToPrimary) rethrow;
+      return connectPrimary();
+    }
   }
+
+  if (useTls && tlsDataPort != null && tlsDataPort > 0) {
+    if (isAborted?.call() ?? false) {
+      throw 'Transfer Cancelled';
+    }
+    try {
+      final tlsDataSock = await connectTransferSocket(
+        host: host,
+        port: tlsDataPort,
+        useTls: true,
+        timeout: dedicatedPortTimeout,
+        expectedPeerFingerprint: expectedPeerFingerprint,
+      );
+      if (isAborted?.call() ?? false) {
+        tlsDataSock.destroy();
+        throw 'Transfer Cancelled';
+      }
+      tuneTransferDataSocket(tlsDataSock);
+      return (socket: tlsDataSock, usedDedicatedPort: true);
+    } on SocketException {
+      if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
+      if (!allowFallbackToPrimary) rethrow;
+      return connectPrimary();
+    } on TimeoutException {
+      if (isAborted?.call() ?? false) throw 'Transfer Cancelled';
+      if (!allowFallbackToPrimary) rethrow;
+      return connectPrimary();
+    }
+  }
+
+  return connectPrimary();
+}
+
+/// Connects a multi-stream data worker using:
+/// 1. Plaintext Direct [fastDataPort] (ONLY when caller already verified a
+///    private WPA2/WPA3 Direct P2P or Hotspot link),
+/// 2. Pinned TLS 1.3 [tlsDataPort] (Router LAN / High-Speed LAN isolate data
+///    server, strictly verified against [expectedPeerFingerprint]),
+/// 3. Transparent fallback to [primaryPort] on network/timeout errors.
+///
+/// Security invariant: [HandshakeException] / [TlsException] (certificate
+/// mismatch / MITM) NEVER falls back and always rethrows immediately.
+Future<Socket> connectFastDataWithTlsFallback({
+  required String host,
+  required int primaryPort,
+  required bool useTls,
+  required Duration timeout,
+  String? expectedPeerFingerprint,
+  int? fastDataPort,
+  int? tlsDataPort,
+  bool Function()? isAborted,
+}) async {
+  final elected = await connectFastDataWithElection(
+    host: host,
+    primaryPort: primaryPort,
+    useTls: useTls,
+    timeout: timeout,
+    expectedPeerFingerprint: expectedPeerFingerprint,
+    fastDataPort: fastDataPort,
+    tlsDataPort: tlsDataPort,
+    isAborted: isAborted,
+  );
+  return elected.socket;
 }
 
 Future<({ServerSocket? plain, SecureServerSocket? secure})>
