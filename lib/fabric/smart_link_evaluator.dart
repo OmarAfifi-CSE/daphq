@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart';
+import 'package:meta/meta.dart';
 
 import 'peer_models.dart';
 
@@ -438,24 +438,12 @@ class SmartLinkEvaluator {
     final bool localHostsGo;
     if (localCaps.localPlatform == PeerPlatform.android &&
         peer.platform == PeerPlatform.windows) {
-      if (peer.caps.direct5gHostCapable) {
-        localHostsGo = false;
-      } else if (localCaps.canHostDirect5g) {
-        localHostsGo = true;
-      } else {
-        localHostsGo = true;
-      }
+      localHostsGo = !peer.caps.direct5gHostCapable;
     } else if (localCaps.localPlatform == PeerPlatform.windows &&
         peer.platform == PeerPlatform.android) {
-      if (localCaps.canHostDirect5g) {
-        localHostsGo = true;
-      } else if (peer.caps.direct5gHostCapable) {
-        localHostsGo = false;
-      } else if (peer.caps.directClientCapable) {
-        localHostsGo = false;
-      } else {
-        localHostsGo = true;
-      }
+      localHostsGo =
+          localCaps.canHostDirect5g ||
+          (!peer.caps.direct5gHostCapable && !peer.caps.directClientCapable);
     } else if (localCaps.canHostDirect5g != peer.caps.direct5gHostCapable) {
       localHostsGo = localCaps.canHostDirect5g;
     } else {

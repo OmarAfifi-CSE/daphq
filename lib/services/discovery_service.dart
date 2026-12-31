@@ -1,11 +1,13 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
-import '../models/discovery_model.dart';
-import '../fabric/peer_models.dart';
-import '../fabric/smart_link_evaluator.dart';
+
 import '../core/app_constants.dart';
+import '../fabric/peer_models.dart';
+import '../models/discovery_model.dart';
+import 'discovery/network_interface_filter.dart';
+import 'discovery/udp_presence_codec.dart';
 
 enum ServiceStatus { idle, discovering, recovering, failed, noConnection }
 
@@ -320,85 +322,23 @@ class DiscoveryService {
     await _openSocket(deviceName);
   }
 
-  static bool isVirtualInterfaceName(String rawName) {
-    final name = rawName.toLowerCase();
-    const virtualKeywords = [
-      'vbox',
-      'vmware',
-      'wsl',
-      'veth',
-      'vethernet',
-      'virtual',
-      'default switch',
-      'pseudo',
-      'teredo',
-      'bluetooth',
-      'tunnel',
-      'loopback',
-      'host-only',
-      'npcap',
-      'hyper-v',
-      'microsoft',
-      'wan miniport',
-      'agile',
-      'isatap',
-      'ras',
-      'vmnet',
-      'docker',
-      'tap',
-      'tun',
-      'tailscale',
-      'zerotier',
-      'wireguard',
-      'wintun',
-      'nordlynx',
-      'proton',
-      'mullvad',
-      'openvpn',
-      'hamachi',
-      'radmin',
-      'utun',
-    ];
-    if (virtualKeywords.any(name.contains)) return true;
-    return RegExp(r'(^|[^a-z0-9])wg\d*($|[^a-z0-9])').hasMatch(name);
-  }
+  static bool isVirtualInterfaceName(String rawName) =>
+      NetworkInterfaceFilter.isVirtualInterfaceName(rawName);
 
   static bool isHotspotOrDirectIp(String? ip) =>
-      SmartLinkEvaluator.isPrivateDirectLinkIp(ip);
+      NetworkInterfaceFilter.isHotspotOrDirectIp(ip);
 
-  static bool isHotspotOrDirectAddress(InternetAddress addr) {
-    return isHotspotOrDirectIp(addr.address);
-  }
+  static bool isHotspotOrDirectAddress(InternetAddress addr) =>
+      NetworkInterfaceFilter.isHotspotOrDirectAddress(addr);
 
-  static bool isUsableAddress(InternetAddress addr) {
-    final ip = addr.address;
-    return !addr.isLoopback &&
-        !ip.startsWith('169.254') &&
-        !ip.startsWith('127.') &&
-        !ip.startsWith('0.');
-  }
+  static bool isUsableAddress(InternetAddress addr) =>
+      NetworkInterfaceFilter.isUsableAddress(addr);
 
-  static bool hasUsableInterface(Iterable<NetworkInterface> interfaces) {
-    return interfaces.any((iface) {
-      if (isVirtualInterfaceName(iface.name) &&
-          !iface.addresses.any(isHotspotOrDirectAddress)) {
-        return false;
-      }
-      return iface.addresses.any(isUsableAddress);
-    });
-  }
+  static bool hasUsableInterface(Iterable<NetworkInterface> interfaces) =>
+      NetworkInterfaceFilter.hasUsableInterface(interfaces);
 
-  static Future<bool> hasActiveLocalNetwork() async {
-    try {
-      final interfaces = await NetworkInterface.list(
-        includeLoopback: false,
-        type: InternetAddressType.IPv4,
-      );
-      return hasUsableInterface(interfaces);
-    } catch (_) {
-      return true;
-    }
-  }
+  static Future<bool> hasActiveLocalNetwork() =>
+      NetworkInterfaceFilter.hasActiveLocalNetwork();
 
   Future<bool> _hasLocalNetwork() async {
     final override = _hasLocalNetworkOverride;
@@ -570,44 +510,33 @@ class DiscoveryService {
   }
 
   void _processPacket(Datagram dg) {
-    try {
-      final json = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
-      if (json['type'] != 'DAPHQ_DISCOVERY') return;
-      final incomingPeerId = json['peerId'] as String?;
-      if (incomingPeerId != null &&
-          _localPeerId != null &&
-          incomingPeerId == _localPeerId) {
-        return;
-      }
+    final packet = UdpPresenceCodec.tryDecode(dg, localPeerId: _localPeerId);
+    if (packet == null) return;
 
-      final ip = dg.address.address;
-
-      if (json['status'] == 'OFFLINE') {
+    switch (packet) {
+      case UdpPresenceOffline(:final ip):
         if (_discoveredDevices.remove(ip) != null &&
             !_devicesController.isClosed) {
           _devicesController.add(_discoveredDevices.values.toList());
         }
-        return;
-      }
-
-      final existing = _discoveredDevices[ip];
-      final device = DiscoveryModel.fromJson(json, ip);
-      _discoveredDevices[ip] = device;
-      if (!_heartbeatController.isClosed) {
-        _heartbeatController.add(device);
-      }
-      final bool changed =
-          existing == null ||
-          existing.name != device.name ||
-          existing.peerId != device.peerId ||
-          existing.certFingerprint != device.certFingerprint ||
-          existing.port != device.port ||
-          existing.caps != device.caps ||
-          existing.lanLink != device.lanLink;
-      if (changed && !_devicesController.isClosed) {
-        _devicesController.add(_discoveredDevices.values.toList());
-      }
-    } catch (_) {}
+      case UdpPresenceOnline(:final device):
+        final existing = _discoveredDevices[device.ip];
+        _discoveredDevices[device.ip] = device;
+        if (!_heartbeatController.isClosed) {
+          _heartbeatController.add(device);
+        }
+        final bool changed =
+            existing == null ||
+            existing.name != device.name ||
+            existing.peerId != device.peerId ||
+            existing.certFingerprint != device.certFingerprint ||
+            existing.port != device.port ||
+            existing.caps != device.caps ||
+            existing.lanLink != device.lanLink;
+        if (changed && !_devicesController.isClosed) {
+          _devicesController.add(_discoveredDevices.values.toList());
+        }
+    }
   }
 
   Future<void> _sendDatagram(
@@ -638,19 +567,14 @@ class DiscoveryService {
     final primarySocket = _sockets.first;
 
     try {
-      final bytes = utf8.encode(
-        jsonEncode({
-          'type': 'DAPHQ_DISCOVERY',
-          'name': deviceName,
-          'status': isOnline ? 'ONLINE' : 'OFFLINE',
-          'port': _listenPort,
-          if (_localPeerId != null) 'peerId': _localPeerId,
-          if (_localFingerprint != null) 'fp': _localFingerprint,
-          if (_localCapabilities != null)
-            'caps': _localCapabilities!.toFlagsByte(),
-          if (_localLanLink != null && _localLanLink!.isKnown)
-            'lanLink': _localLanLink!.toJson(),
-        }),
+      final bytes = UdpPresenceCodec.encodePresence(
+        deviceName: deviceName,
+        isOnline: isOnline,
+        listenPort: _listenPort,
+        peerId: _localPeerId,
+        certFingerprint: _localFingerprint,
+        capabilities: _localCapabilities,
+        lanLink: _localLanLink,
       );
 
       final interfaces = await NetworkInterface.list(

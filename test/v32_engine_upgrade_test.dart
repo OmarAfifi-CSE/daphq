@@ -5,12 +5,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:daphq/controllers/receiver_controller.dart';
-import 'package:daphq/controllers/sender_controller.dart';
-import 'package:daphq/controllers/tiny_file_prefetcher.dart';
-import 'package:daphq/controllers/transfer_buffer_pool.dart';
-import 'package:daphq/controllers/transfer_resume_store.dart';
-import 'package:daphq/controllers/v2_protocol_framing.dart';
+import 'package:daphq/protocol/receiver_controller.dart';
+import 'package:daphq/protocol/sender_controller.dart';
+import 'package:daphq/protocol/tiny_file_prefetcher.dart';
+import 'package:daphq/protocol/transfer_resume_store.dart';
+import 'package:daphq/protocol/transfer_protocol.dart';
 import 'package:daphq/fabric/direct_native_bridge.dart';
 import 'package:daphq/fabric/peer_models.dart';
 import 'package:daphq/fabric/peer_registry.dart';

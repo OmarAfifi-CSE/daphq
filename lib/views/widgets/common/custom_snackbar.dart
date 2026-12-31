@@ -53,6 +53,7 @@ class CustomSnackBar {
             if (createdEntry.mounted) {
               createdEntry.remove();
             }
+            createdEntry.dispose();
           },
         ),
       );
@@ -181,14 +182,17 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
           return const SizedBox.shrink();
         }
         return Positioned(
-          bottom: 50 + (10 * (1 - _animation.value)),
+          bottom: 50,
           left: 20,
           right: 20,
-          child: Opacity(
-            opacity: _animation.value.clamp(0.0, 1.0),
-            child: Transform.scale(
-              scale: 0.9 + (0.1 * _animation.value),
-              child: child,
+          child: Transform.translate(
+            offset: Offset(0, -10 * (1 - _animation.value)),
+            child: Opacity(
+              opacity: _animation.value.clamp(0.0, 1.0),
+              child: Transform.scale(
+                scale: 0.9 + (0.1 * _animation.value),
+                child: RepaintBoundary(child: child),
+              ),
             ),
           ),
         );
@@ -210,13 +214,13 @@ class _GlobalSnackBarWidgetState extends State<_GlobalSnackBarWidget>
                       borderRadius: BorderRadius.circular(16),
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.3),
+                          color: Colors.black.withAlpha(77),
                           blurRadius: 15,
                           offset: const Offset(0, 8),
                         ),
                       ],
                       border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.1),
+                        color: Colors.white.withAlpha(26),
                       ),
                     ),
                     child: Row(

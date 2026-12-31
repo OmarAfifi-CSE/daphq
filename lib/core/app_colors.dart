@@ -14,8 +14,8 @@ class AppColors {
   static const Color dialogBackground = Color(0xFF161628);
 
   /// Card / container overlay for Glassmorphism.
-  static Color cardOverlay = Colors.white.withAlpha(10);
-  static Color cardBorder = Colors.white.withAlpha(20);
+  static const Color cardOverlay = Color(0x0AFFFFFF);
+  static const Color cardBorder = Color(0x14FFFFFF);
 
   /// Elevated surface (slightly brighter than card).
   static const Color surfaceElevated = Color(0xFF1E1E38);

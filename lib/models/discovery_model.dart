@@ -54,3 +54,20 @@ class DiscoveryModel {
   @override
   int get hashCode => Object.hash(ip, name, peerId);
 }
+
+/// Projection helper keeping [UnifiedPeer] free of upward imports to
+/// [DiscoveryModel] (eliminating the `peer_models <-> discovery_model` cycle).
+extension UnifiedPeerDiscoveryProjection on UnifiedPeer {
+  DiscoveryModel toDiscoveryModel() {
+    return DiscoveryModel(
+      name: name,
+      ip: lanIp ?? 'ble:${bleAddress ?? peerId}',
+      lastSeen: lastSeenLan ?? lastSeenBle ?? DateTime.now(),
+      peerId: isLegacyV1 ? null : peerId,
+      certFingerprint: certFingerprint,
+      port: port,
+      caps: caps,
+      lanLink: lanLink,
+    );
+  }
+}

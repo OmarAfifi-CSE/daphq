@@ -1,6 +1,4 @@
-import 'package:flutter/foundation.dart';
-
-import '../models/discovery_model.dart';
+import 'package:meta/meta.dart';
 
 enum PeerPlatform {
   unknown,
@@ -258,19 +256,6 @@ class UnifiedPeer {
     if (hasLan && hasBle) return PeerTransportKind.dualLanAndBle;
     if (hasBle) return PeerTransportKind.bleDirectOnly;
     return PeerTransportKind.lanOnly;
-  }
-
-  DiscoveryModel toDiscoveryModel() {
-    return DiscoveryModel(
-      name: name,
-      ip: lanIp ?? 'ble:${bleAddress ?? peerId}',
-      lastSeen: lastSeenLan ?? lastSeenBle ?? DateTime.now(),
-      peerId: isLegacyV1 ? null : peerId,
-      certFingerprint: certFingerprint,
-      port: port,
-      caps: caps,
-      lanLink: lanLink,
-    );
   }
 
   UnifiedPeer copyWith({

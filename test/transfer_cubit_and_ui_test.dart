@@ -8,10 +8,11 @@ import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:daphq/core/app_colors.dart';
-import 'package:daphq/core/desktop_window_helper.dart';
-import 'package:daphq/core/picked_directory_resolver.dart';
+import 'package:daphq/platform/desktop_window_helper.dart';
+import 'package:daphq/core/utils/picked_directory_resolver.dart';
 import 'package:daphq/cubits/transfer_cubit.dart';
 import 'package:daphq/cubits/transfer_state.dart';
+import 'package:daphq/fabric/direct_native_bridge.dart';
 import 'package:daphq/fabric/peer_models.dart';
 import 'package:daphq/fabric/smart_link_evaluator.dart';
 import 'package:daphq/models/discovery_model.dart';
@@ -22,16 +23,16 @@ import 'package:daphq/views/widgets/common/animated_background.dart';
 import 'package:daphq/views/widgets/common/animated_press_button.dart';
 import 'package:daphq/views/widgets/common/custom_snackbar.dart';
 import 'package:daphq/views/widgets/common/daphq_card.dart';
-import 'package:daphq/views/widgets/common/history_dialog.dart';
-import 'package:daphq/views/widgets/common/info_dialog.dart';
-import 'package:daphq/views/widgets/common/orbital_radar.dart';
-import 'package:daphq/views/widgets/common/transfer_progress_view.dart';
-import 'package:daphq/views/widgets/common/trusted_devices_dialog.dart';
-import 'package:daphq/views/widgets/common/unified_dashboard.dart';
-import 'package:daphq/views/widgets/common/update_dialog.dart';
-import 'package:daphq/views/widgets/discovery_status_banner.dart';
-import 'package:daphq/views/widgets/receiver/auth_dialog.dart';
-import 'package:daphq/views/widgets/sender/device_transfer_menu.dart';
+import 'package:daphq/views/widgets/dashboard/orbital_radar.dart';
+import 'package:daphq/views/widgets/dashboard/unified_dashboard.dart';
+import 'package:daphq/views/widgets/dialogs/auth_dialog.dart';
+import 'package:daphq/views/widgets/dialogs/history_dialog.dart';
+import 'package:daphq/views/widgets/dialogs/info_dialog.dart';
+import 'package:daphq/views/widgets/dialogs/trusted_devices_dialog.dart';
+import 'package:daphq/views/widgets/dialogs/update_dialog.dart';
+import 'package:daphq/views/widgets/home/discovery_status_banner.dart';
+import 'package:daphq/views/widgets/transfer/device_transfer_menu.dart';
+import 'package:daphq/views/widgets/transfer/transfer_progress_view.dart';
 import 'package:daphq/services/discovery_service.dart';
 
 class _FakeTransferCubit extends Cubit<TransferState> implements TransferCubit {
@@ -118,6 +119,20 @@ class _FakeTransferCubit extends Cubit<TransferState> implements TransferCubit {
   }) async {
     lastAuthAccept = accept;
     lastAuthTrust = trustPeer;
+  }
+
+  @override
+  LinkPlan planForPeer(UnifiedPeer peer) {
+    final localCaps =
+        state.localRadioCapabilities ??
+        LocalRadioCapabilities.fallbackForPlatform(
+          DirectNativeBridge.currentPlatform(),
+        );
+    return const SmartLinkEvaluator().planTransfer(
+      peer: peer,
+      localCaps: localCaps,
+      localPeerId: state.localPeerId ?? '',
+    );
   }
 
   @override
@@ -1082,11 +1097,17 @@ void main() {
         addTearDown(cubit.close);
 
         // Windows desktop (1100x700)
-        await tester.binding.setSurfaceSize(const Size(1100, 700));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.physicalSize = const Size(1100, 700);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
 
         await tester.pumpWidget(
-          _wrapWithApp(cubit: cubit, child: const HistoryDialog(isDesktop: true)),
+          _wrapWithApp(
+            cubit: cubit,
+            designSize: const Size(1100, 700),
+            child: const HistoryDialog(isDesktop: true),
+          ),
         );
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 80)),
@@ -1097,9 +1118,13 @@ void main() {
         expect(tester.takeException(), isNull);
 
         // Mobile viewport (360x690)
-        await tester.binding.setSurfaceSize(const Size(360, 690));
+        tester.view.physicalSize = const Size(360, 690);
         await tester.pumpWidget(
-          _wrapWithApp(cubit: cubit, child: const HistoryDialog(isDesktop: false)),
+          _wrapWithApp(
+            cubit: cubit,
+            designSize: const Size(360, 690),
+            child: const HistoryDialog(isDesktop: false),
+          ),
         );
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 80)),
@@ -1107,6 +1132,10 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
 
         expect(find.text('Transfer History'), findsOneWidget);
+        expect(
+          find.textContaining('Very_Long_History_Filename_2026'),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       },
     );
@@ -2293,6 +2322,83 @@ void main() {
           expect(dangerTexts, isEmpty);
         }
         await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'OrbitalRadar orbiting peer nodes remain clickable at all 4 quadrant angles after GPU Transform.translate optimization',
+      (tester) async {
+        tester.view.physicalSize = const Size(420, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final peers = List<UnifiedPeer>.generate(
+          4,
+          (i) => UnifiedPeer(
+            peerId: 'orbit-peer-$i',
+            name: 'Peer-$i',
+            platform: PeerPlatform.android,
+            lanIp: '192.168.1.${50 + i}',
+            caps: const PeerCapabilities(
+              tlsSupported: true,
+              direct5gHostCapable: true,
+              directClientCapable: true,
+              multiStreamSupported: true,
+              platform: PeerPlatform.android,
+            ),
+            lastSeenLan: DateTime.now(),
+          ),
+        );
+
+        final cubit = _FakeTransferCubit(
+          TransferState(
+            model: TransferModel(),
+            isReceiving: true,
+            unifiedPeers: peers,
+            discoveredDevices: peers
+                .map((p) => p.toDiscoveryModel())
+                .toList(growable: false),
+            localRadioCapabilities: const LocalRadioCapabilities(
+              hasWifi: true,
+              hasBle: false,
+              canHostDirect5g: true,
+              localPlatform: PeerPlatform.windows,
+            ),
+          ),
+        );
+        addTearDown(cubit.close);
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            cubit: cubit,
+            designSize: const Size(420, 820),
+            child: const SizedBox(
+              height: 460,
+              child: Center(child: OrbitalRadar(isDesktop: false, size: 320)),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Tap EVERY orbiting node across all 4 quadrants (0°, 90°, 180°, 270°)
+        // and verify DeviceTransferMenu genuinely opens for each one.
+        for (int i = 0; i < 4; i++) {
+          final targetName = 'Peer-$i';
+          expect(find.text(targetName), findsOneWidget);
+          await tester.tap(find.text(targetName));
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(
+            find.text('Send to $targetName'),
+            findsOneWidget,
+            reason:
+                'Orbiting peer $targetName failed hit-testing and did not open DeviceTransferMenu',
+          );
+          // Dismiss the opened bottom sheet before testing the next quadrant.
+          Navigator.of(tester.element(find.text('Send to $targetName'))).pop();
+          await tester.pump(const Duration(milliseconds: 250));
+        }
+        expect(tester.takeException(), isNull);
       },
     );
   });

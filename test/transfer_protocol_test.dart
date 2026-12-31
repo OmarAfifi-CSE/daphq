@@ -6,9 +6,9 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
-import 'package:daphq/controllers/receiver_controller.dart';
-import 'package:daphq/controllers/sender_controller.dart';
-import 'package:daphq/controllers/v2_protocol_framing.dart';
+import 'package:daphq/protocol/receiver_controller.dart';
+import 'package:daphq/protocol/sender_controller.dart';
+import 'package:daphq/protocol/transfer_protocol.dart';
 import 'package:daphq/core/app_constants.dart';
 import 'package:daphq/models/transfer_model.dart';
 import 'package:daphq/security/device_identity_service.dart';

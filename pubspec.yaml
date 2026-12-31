@@ -27,6 +27,7 @@ dependencies:
   connectivity_plus: ^7.3.2
   storage_space: ^1.4.0
   ffi: ^2.2.0
+  meta: ^1.16.0
   flutter_markdown_plus: ^1.1.0
   open_filex: ^5.0.0
   basic_utils: ^5.8.2

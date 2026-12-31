@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
+import 'package:meta/meta.dart';
 import 'package:path_provider/path_provider.dart';
+
+import '../core/storage/atomic_file_writer.dart';
+import '../core/utils/formatters.dart';
 
 /// Result of checking a peer's TLS certificate fingerprint against the local trust store.
 enum TrustCheckResult {
@@ -48,28 +51,10 @@ class TrustedDevice {
     );
   }
 
-  String get formattedLastSeen {
-    if (lastSeen <= 0) return '';
-    final date = DateTime.fromMillisecondsSinceEpoch(lastSeen);
-    final now = DateTime.now();
-    final diff = now.difference(date);
-    if (diff.isNegative || diff.inMinutes < 1) {
-      return 'Just now';
-    }
-    if (diff.inHours < 1) {
-      return '${diff.inMinutes}m ago';
-    }
-    if (diff.inDays < 1 && date.day == now.day) {
-      return '${diff.inHours}h ago';
-    }
-    final yesterday = now.subtract(const Duration(days: 1));
-    if (date.year == yesterday.year &&
-        date.month == yesterday.month &&
-        date.day == yesterday.day) {
-      return 'Yesterday';
-    }
-    return '${date.day}/${date.month}/${date.year}';
-  }
+  String get formattedLastSeen => DaphqFormatters.formatRelativeTimestamp(
+    lastSeen,
+    useHourRelativeToday: true,
+  );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'peerId': peerId,
@@ -120,23 +105,13 @@ class TrustedDevicesService {
   static const String _storeFileName = 'daphq_trusted_devices.json';
 
   final Future<Directory> Function() _directoryProvider;
-  Future<void> _writeQueue = Future<void>.value();
+  final AsyncSerialQueue _queue = AsyncSerialQueue();
 
   TrustedDevicesService({Future<Directory> Function()? directoryProvider})
       : _directoryProvider =
             directoryProvider ?? getApplicationSupportDirectory;
 
-  Future<T> _enqueue<T>(Future<T> Function() op) {
-    final completer = Completer<T>();
-    _writeQueue = _writeQueue.then((_) async {
-      try {
-        completer.complete(await op());
-      } catch (e, st) {
-        completer.completeError(e, st);
-      }
-    });
-    return completer.future;
-  }
+  Future<T> _enqueue<T>(Future<T> Function() op) => _queue.enqueue(op);
 
   Future<File> _getFile() async {
     final dir = await _directoryProvider();
@@ -148,11 +123,8 @@ class TrustedDevicesService {
 
   Future<List<TrustedDevice>> _readUnlocked() async {
     final file = await _getFile();
-    if (!await file.exists()) {
-      return <TrustedDevice>[];
-    }
-    final raw = await file.readAsString();
-    if (raw.trim().isEmpty) {
+    final raw = await AtomicFileWriter.readStringRecoveringBackup(file);
+    if (raw == null || raw.trim().isEmpty) {
       return <TrustedDevice>[];
     }
     final decoded = jsonDecode(raw);
@@ -168,10 +140,8 @@ class TrustedDevicesService {
 
   Future<void> _writeUnlocked(List<TrustedDevice> devices) async {
     final file = await _getFile();
-    final tmp = File('${file.path}.tmp');
     final encoded = jsonEncode(devices.map((d) => d.toJson()).toList());
-    await tmp.writeAsString(encoded, flush: true);
-    await tmp.rename(file.path);
+    await AtomicFileWriter.writeString(file, encoded, flush: true);
   }
 
   Future<List<TrustedDevice>> listTrustedDevices() {
