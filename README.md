@@ -11,6 +11,7 @@
     <a href="https://daphq.omar-afifi.com/"><img alt="Official Website" src="https://img.shields.io/badge/Website-daphq.omar--afifi.com-448AFF?style=for-the-badge&logo=google-chrome&logoColor=white&labelColor=0A0A1A"></a>
     <a href="https://github.com/OmarAfifi-CSE/daphq/releases/latest"><img alt="Download Latest Release" src="https://img.shields.io/github/v/release/omarafifi-cse/daphq?style=for-the-badge&color=34D399&logo=github&label=Download&labelColor=0A0A1A"></a>
     <a href="https://github.com/OmarAfifi-CSE/daphq/blob/master/LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/omarafifi-cse/daphq?style=for-the-badge&color=448AFF&labelColor=0A0A1A"></a>
+    <a href="https://ko-fi.com/omarafifi"><img alt="Support Project" src="https://img.shields.io/badge/Support_Project-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white&labelColor=0A0A1A"></a>
   </p>
 
   <p>
@@ -146,5 +147,5 @@ powershell -ExecutionPolicy Bypass -File .\build_and_export.ps1
 
 <div align="center">
   <i>Made with care by <a href="https://github.com/omarafifi-cse">Omar Afifi</a>.</i><br>
-  <sub>Licensed under the <a href="LICENSE">MIT License</a> · Report bugs or request features via <a href="https://github.com/OmarAfifi-CSE/daphq/issues">GitHub Issues</a>.</sub>
+  <sub>Licensed under the <a href="LICENSE">MIT License</a> · <a href="https://ko-fi.com/omarafifi">Support Project</a> · Report bugs or request features via <a href="https://github.com/OmarAfifi-CSE/daphq/issues">GitHub Issues</a>.</sub>
 </div>

@@ -28,6 +28,9 @@ class AppConstants {
   /// Official Website URL for downloads and updates.
   static const String websiteUrl = 'https://daphq.omar-afifi.com/';
 
+  /// Voluntary creator support URL (Ko-fi).
+  static const String supportUrl = 'https://ko-fi.com/omarafifi';
+
   /// Foreground Service ID.
   static const int foregroundServiceId = 100;
 
@@ -97,6 +100,7 @@ class AppConstants {
   static const String infoStep3Title = 'Accept Once — or Trust Forever';
   static const String infoStep3Desc = 'Transfers stay private and ask before saving. Check "Trust this device" once so your own devices send instantly next time.';
   static const String gotIt = 'Got it';
+  static const String supportAction = 'Support Project';
 
   // --- Discovery Status ---
   static const String discoveryConflictTitle = 'Network discovery is blocked';
